@@ -40,6 +40,13 @@ image = sbom["env"]["SYFT_IMAGE"]
 assert re.fullmatch(r"ghcr\.io/anchore/syft:v[0-9.]+@sha256:[0-9a-f]{64}", image), f"Syft is not pinned by digest: {image}"
 runs = " ".join(s.get("run", "") for s in sbom["steps"])
 assert "for image in base full; do" in runs and 'spdx-json=/out/sbom-$image.spdx.json' in runs, "the SBOM job does not make the SBOM of each image"
+# Syft reads an archive in a container with no network, and no credential, token
+# or Docker socket reaches it.
+make = next(s["run"] for s in sbom["steps"] if s.get("name") == "Make the SBOMs")
+assert "docker save" in runs and '"docker-archive:/in/$image.tar"' in runs, "Syft does not read an archive of the image"
+assert "--network none" in make and "--read-only" in make, "the Syft container has a network or a writable root"
+for forbidden in ("config.json", "docker.sock", "GITHUB_TOKEN", "secrets."):
+    assert forbidden not in make, f"the Syft container can reach {forbidden}"
 assert "gh release" not in runs, "the SBOM job makes a release"
 release = jobs["release"]
 assert release["needs"] == "sbom", "the release does not wait for the SBOMs"

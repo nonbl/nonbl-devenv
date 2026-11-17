@@ -57,10 +57,11 @@ jobs:
           DEVENV_REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   # The SBOM of each published image: the packages with their versions, licences
-  # and source packages. The images are pulled with the workflow's own login, so
-  # this works while a package is still private. The Syft image is third-party
-  # code that holds that login, so it is pinned by digest and the job's token
-  # can read packages and the repository, and write nothing.
+  # and source packages. The runner pulls each image with the workflow's own
+  # login, so this works while a package is still private, and Syft, third-party
+  # code, reads the image as an archive in a container that has no network and no
+  # credentials. It is pinned by digest, and the job's token can read packages and
+  # the repository and write nothing.
   sbom:
     needs: [base, full]
     runs-on: ubuntu-24.04
@@ -74,14 +75,26 @@ jobs:
         run: echo "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      # An image is pulled and saved as an archive, which is far more than the
+      # runner's free disk.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache
+          df -h /
       - name: Make the SBOMs
         run: |
+          mkdir archives
           for image in base full; do
-            docker run --rm --user 0:0 \
-              -v "$HOME/.docker/config.json:/root/.docker/config.json:ro" \
-              -v "$PWD:/out" "$SYFT_IMAGE" \
-              "registry:$DEVENV_REGISTRY/$image:$GITHUB_REF_NAME" \
+            docker pull "$DEVENV_REGISTRY/$image:$GITHUB_REF_NAME"
+            docker save --output "archives/$image.tar" "$DEVENV_REGISTRY/$image:$GITHUB_REF_NAME"
+            docker rmi "$DEVENV_REGISTRY/$image:$GITHUB_REF_NAME"
+            docker run --rm --network none --read-only --tmpfs /tmp:rw,mode=1777 --user "$(id -u):$(id -g)" \
+              -e SYFT_CHECK_FOR_APP_UPDATE=false \
+              -v "$PWD/archives:/in:ro" -v "$PWD:/out" "$SYFT_IMAGE" \
+              "docker-archive:/in/$image.tar" \
+              --source-name "$DEVENV_REGISTRY/$image" --source-version "$GITHUB_REF_NAME" \
               -o "spdx-json=/out/sbom-$image.spdx.json"
+            rm "archives/$image.tar"
           done
       - uses: actions/upload-artifact@v4
         with:
