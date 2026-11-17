@@ -1,0 +1,110 @@
+# SPDX-FileCopyrightText: 2026 Crown Orange, Bulgaria
+#
+# SPDX-License-Identifier: Apache-2.0
+
+# Publishes the base and full images to the GitHub Container Registry when a
+# version tag is pushed: ghcr.io/nonbl/nonbl-devenv/base:<tag> and
+# ghcr.io/nonbl/nonbl-devenv/full:<tag>.
+name: Publish images
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  DEVENV_REGISTRY: ghcr.io/nonbl/nonbl-devenv
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash tests/run.sh
+
+  base:
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - run: ./build.sh base --engine docker --tag "$GITHUB_REF_NAME" --push
+        env:
+          DEVENV_REGISTRY_USER: ${{ github.actor }}
+          DEVENV_REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  full:
+    needs: test
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      # The image holds the desktop Qt and the WebAssembly Qt's build tree, far
+      # more than the runner's free disk.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache
+          df -h /
+      - run: ./build.sh full --engine docker --tag "$GITHUB_REF_NAME" --push
+        env:
+          DEVENV_REGISTRY_USER: ${{ github.actor }}
+          DEVENV_REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  # The SBOM of each published image: the packages with their versions, licences
+  # and source packages. The images are pulled with the workflow's own login, so
+  # this works while a package is still private. The Syft image is third-party
+  # code that holds that login, so it is pinned by digest and the job's token
+  # can read packages and the repository, and write nothing.
+  sbom:
+    needs: [base, full]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: read
+    env:
+      SYFT_IMAGE: ghcr.io/anchore/syft:v1.57.2@sha256:e97e20b6e6d1699c60296b66ab337941724f9bd06ac279d893eda89601fc4b2a
+    steps:
+      - name: Log in to the registry
+        run: echo "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Make the SBOMs
+        run: |
+          for image in base full; do
+            docker run --rm --user 0:0 \
+              -v "$HOME/.docker/config.json:/root/.docker/config.json:ro" \
+              -v "$PWD:/out" "$SYFT_IMAGE" \
+              "registry:$DEVENV_REGISTRY/$image:$GITHUB_REF_NAME" \
+              -o "spdx-json=/out/sbom-$image.spdx.json"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sbom
+          path: sbom-*.spdx.json
+          if-no-files-found: error
+
+  # The release of the tag, with the SBOMs. It is the only job that writes
+  # contents, and it runs no code but the GitHub CLI.
+  release:
+    needs: sbom
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: sbom
+      - name: Release
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$GITHUB_REF_NAME" \
+            --notes "The base and full images, ghcr.io/nonbl/nonbl-devenv/<image>:$GITHUB_REF_NAME. The SBOM of each is attached." \
+            sbom-base.spdx.json sbom-full.spdx.json
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

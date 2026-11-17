@@ -1,0 +1,99 @@
+nonbl-devenv, the full image
+
+This image bundles the third-party software named below. Each is installed or
+built from the release its maintainers publish, and keeps its own licence.
+
+Qt @QT_VERSION@
+
+  Qt is copyright The Qt Company Ltd. and other contributors. The modules
+  installed are qtbase, qtdeclarative, qtsvg, qtshadertools, qtimageformats
+  and qtwebsockets, with the ICU libraries the Qt release bundles.
+
+  The desktop Qt libraries in this image are used under the GNU Lesser General
+  Public License, version 3 (LGPL-3.0-only); the text is
+  /usr/share/doc/nonbl-devenv/LGPL-3.0-only.txt. The desktop libraries are
+  shared libraries under /opt/Qt/@QT_VERSION@/gcc_64; a program linked against
+  them can run against a rebuilt copy of the same modules put in their place.
+
+  The Qt tools, the compiled programs in the bin and libexec folders of
+  /opt/Qt/@QT_VERSION@/gcc_64 (moc, rcc, uic, qmlcachegen, qmllint and the
+  others), are under the Qt tool licence,
+  GPL-3.0-only WITH Qt-GPL-exception-1.0: the GNU General Public License,
+  version 3, with The Qt Company's exception, which lets a work that contains
+  the output of a tool be distributed under terms of its own. The texts of the
+  licence and the exception are in the LICENSES folder of the Qt source named
+  below.
+
+  Source: the desktop Qt is the binary release of The Qt Company, fetched with
+  aqtinstall from download.qt.io; aqtinstall rewrites the install prefix in
+  qmake, the pkg-config files and the .prl files (lib/libQt6*.prl), sets the
+  edition in mkspecs/qconfig.pri to OpenSource and adds bin/qt.conf. The
+  image deletes qtdeclarative's two test helper modules, QuickTestUtils and
+  QuickControlsTestUtils, whose libraries are GPL-3.0-only: their libraries,
+  headers, CMake and module files, and the QML plugin Qt.test.controls, which
+  carries the code of the second. Nothing else is changed. The source of the
+  same release is at
+  https://download.qt.io/official_releases/qt/@QT_SERIES@/@QT_VERSION@/submodules/
+
+  The WebAssembly build of Qt is in this image, in /opt/qt-wasm, with the same
+  six modules. Qt for WebAssembly is available from The Qt Company under a
+  commercial licence or under the GNU General Public License, version 3, and
+  is used here under the GNU General Public License, version 3
+  (GPL-3.0-only); the text is /usr/share/doc/nonbl-devenv/GPL-3.0-only.txt.
+  Its libraries are static: a program built with them contains the Qt code it
+  uses, so a program built with them and given to others is subject to the
+  GPL-3.0-only, unless a commercial Qt licence covers it.
+
+  It is built from the source of the same release: the repository
+  https://code.qt.io/qt/qt5.git at the tag v@QT_VERSION@ (the commit
+  @QT_COMMIT@), its modules fetched
+  with its init-repository, run as
+  ./init-repository -f --module-subset=qtbase,qtdeclarative,qtwebsockets,qtshadertools,qtsvg,qtimageformats
+  The same source is published as one archive,
+  https://download.qt.io/official_releases/qt/@QT_SERIES@/@QT_VERSION@/single/qt-everywhere-src-@QT_VERSION@.tar.xz
+  In that source tree, with the environment of the Emscripten SDK named below
+  sourced (/opt/emsdk/emsdk_env.sh), Qt is configured and built with
+  ./configure -qt-host-path /opt/Qt/@QT_VERSION@/gcc_64 @QT_WASM_CONFIGURE@ -prefix /opt/qt-wasm/qtbase
+  cmake --build . --parallel -t qtbase -t qtdeclarative -t qtwebsockets -t qtshadertools -t qtsvg -t qtimageformats
+@IF_INSTALL@  cmake --install .
+  for m in qtbase qtsvg qtimageformats qtshadertools qtdeclarative qtwebsockets; do cmake --install $m --component sbom; done
+@IF_BUILD_TREE@  The complete source of this build is /opt/qt-wasm itself, the source
+@IF_BUILD_TREE@  tree it was built from.
+@IF_INSTALL@  It was built in a folder of its own and installed into /opt/qt-wasm,
+@IF_INSTALL@  and the source and build folder was deleted:
+@IF_INSTALL@  this image holds none of Qt's source. The complete source of this
+@IF_INSTALL@  build is the repository above at that commit, with the modules that
+@IF_INSTALL@  init-repository command fetches, or the archive above; the commands
+@IF_INSTALL@  above build and install it from that source.
+
+  Qt's libraries contain third-party code (FreeType, HarfBuzz, libpng,
+  libjpeg-turbo, zlib, PCRE2, libtiff, libwebp and others), each under its own
+  licence. The licence texts and copyright notices are in the src/3rdparty
+  folder of each Qt module in the source named above, and Qt's documentation
+  lists the components: https://doc.qt.io/qt-6/licenses-used-in-qt.html
+  The static WebAssembly libraries carry that code into every program built
+  with them.
+
+Emscripten SDK @EMSDK_VERSION@
+
+  The compiler that targets WebAssembly, in /opt/emsdk, installed with emsdk
+  from its release tag. emsdk is MIT-licensed (/opt/emsdk/LICENSE). It installs
+  Emscripten (the MIT and University of Illinois/NCSA licences),
+  LLVM (Apache-2.0 with LLVM exceptions), Binaryen (Apache-2.0) and Node.js
+  (MIT); each keeps its own licence. The emsdk
+  source is at https://github.com/emscripten-core/emsdk (the tag
+  @EMSDK_VERSION@) and Emscripten's at
+  https://github.com/emscripten-core/emscripten
+
+  emsdk also installs Node.js, whose licence is the LICENSE file in its folder
+  under /opt/emsdk/node, and the npm packages of Emscripten, in
+  /opt/emsdk/upstream/emscripten/node_modules, among them the Google Closure
+  Compiler (Apache-2.0) with its Java libraries; each package keeps its own
+  licence in its folder. A program built with Emscripten contains Emscripten's
+  runtime libraries: musl libc (MIT), libc++, libc++abi, libunwind and
+  compiler-rt (Apache-2.0 with LLVM exceptions) and mimalloc (MIT); their
+  licence files are in /opt/emsdk/upstream/emscripten/system/lib.
+
+The packages installed from the Fedora repositories carry their own licences,
+under /usr/share/licenses; /usr/share/doc/nonbl-devenv/NOTICE-fedora says where
+their source is.

@@ -1,0 +1,16 @@
+[
+  {
+    "remoteUser": "dev",
+    "customizations": {
+      "vscode": {
+        "extensions": [
+          "ms-vscode.cmake-tools",
+          "llvm-vs-code-extensions.vscode-clangd",
+          "ms-vscode.cpptools",
+          "anthropic.claude-code",
+          "sst-dev.opencode"
+        ]
+      }
+    }
+  }
+]

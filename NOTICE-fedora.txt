@@ -1,0 +1,27 @@
+The Fedora packages of this image
+
+This image is built on Fedora, the release in /etc/fedora-release. What it
+installs with dnf comes from the Fedora repositories, as Fedora builds it; the
+image does not change those programs or libraries. Each package keeps its own
+licence: its metadata names it (rpm -qi <package>) and its licence files are
+under /usr/share/licenses. Many of the packages are under the GNU General
+Public License or the GNU Lesser General Public License, among them GCC,
+binutils, GDB and glibc.
+
+The complete corresponding source of a package is the source RPM it was built
+from. The source RPM's name:
+
+  rpm -q --qf '%{SOURCERPM}\n' <package>
+
+and the source RPM itself, from this image or any Fedora system:
+
+  dnf download --source <package>
+
+Fedora publishes the packaging sources at https://src.fedoraproject.org/ and
+its builds, with their source RPMs, at https://koji.fedoraproject.org/koji/.
+
+Every installed package, with its version, licence and source RPM:
+
+  rpm -qa --qf '%{NAME}\t%{VERSION}-%{RELEASE}\t%{LICENSE}\t%{SOURCERPM}\n'
+
+The SBOM published with each image tag lists the same packages.
