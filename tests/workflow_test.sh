@@ -6,8 +6,10 @@
 
 # The publish workflow: it runs on a version tag only, tests before it builds,
 # pushes both images, makes the SBOM of each with a Syft image pinned by digest
-# in a job that cannot write, and attaches them as release assets in a job that
-# runs no third-party code and is the only one with the permission to write.
+# in a job that cannot write, pushes the source of both images as one artifact
+# with an ORAS image pinned by digest, and attaches the SBOMs as release assets
+# in a job that runs no third-party code and is the only one with the permission
+# to write contents.
 set -euo pipefail
 
 fail() {
@@ -27,7 +29,7 @@ trigger = doc.get("on", doc.get(True))
 assert trigger == {"push": {"tags": ["v*"]}}, f"the workflow runs on {trigger}"
 assert doc["permissions"] == {"contents": "read"}, "the default permission is not read-only"
 jobs = doc["jobs"]
-assert set(jobs) == {"test", "base", "full", "sbom", "release"}, f"jobs: {sorted(jobs)}"
+assert set(jobs) == {"test", "base", "full", "sbom", "source", "release"}, f"jobs: {sorted(jobs)}"
 for image in ("base", "full"):
     assert jobs[image]["needs"] == "test", f"{image} does not wait for the tests"
     assert jobs[image]["permissions"] == {"contents": "read", "packages": "write"}, f"{image} permissions"
@@ -48,8 +50,30 @@ assert "--network none" in make and "--read-only" in make, "the Syft container h
 for forbidden in ("config.json", "docker.sock", "GITHUB_TOKEN", "secrets."):
     assert forbidden not in make, f"the Syft container can reach {forbidden}"
 assert "gh release" not in runs, "the SBOM job makes a release"
+# The source artifact: sources.sh collects it from the pushed images, and ORAS,
+# third-party code pinned by digest, pushes every file of it as its own layer.
+# The ORAS container gets the registry login, read-only, and no token, socket or
+# other credential.
+source = jobs["source"]
+assert source["needs"] == ["base", "full"], "the source job does not wait for both images"
+assert source["permissions"] == {"contents": "read", "packages": "write"}, "the source job permissions"
+oras = source["env"]["ORAS_IMAGE"]
+assert re.fullmatch(r"ghcr\.io/oras-project/oras:v[0-9]+\.[0-9]+\.[0-9]+@sha256:[0-9a-f]{64}", oras), f"ORAS is not pinned by digest: {oras}"
+runs = " ".join(s.get("run", "") for s in source["steps"])
+assert './sources.sh --tag "$GITHUB_REF_NAME"' in runs, "the source job does not run sources.sh at the tag"
+assert "rm -rf /usr/share/dotnet" in runs, "the source job does not free disk"
+push = next(s["run"] for s in source["steps"] if s.get("name") == "Push the source")
+assert '"$ORAS_IMAGE"' in push and " push " in push, "the source is not pushed with ORAS"
+assert '"$DEVENV_REGISTRY/source:$GITHUB_REF_NAME"' in push, "the source is not pushed at the tag"
+assert "--artifact-type application/vnd.nonbl.devenv.source.v1" in push, "the source artifact type"
+for media in ("application/x-rpm", "application/x-tar", "application/gzip", "application/zip", "text/tab-separated-values"):
+    assert media in push, f"no file is pushed as {media}"
+assert re.search(r'-v "\$HOME/\.docker/config\.json:[^"]*:ro"', push), "the registry login is not mounted read-only"
+for forbidden in ("docker.sock", "GITHUB_TOKEN", "secrets.", "--privileged"):
+    assert forbidden not in push, f"the ORAS container can reach {forbidden}"
+assert "gh release" not in runs, "the source job makes a release"
 release = jobs["release"]
-assert release["needs"] == "sbom", "the release does not wait for the SBOMs"
+assert release["needs"] == ["sbom", "source"], "the release does not wait for the SBOMs and the source"
 assert release["permissions"] == {"contents": "write"}, "the release job permissions"
 uses = [s["uses"] for s in release["steps"] if "uses" in s]
 assert uses == ["actions/download-artifact@v4"], f"the release job runs other code: {uses}"
@@ -57,8 +81,9 @@ runs = " ".join(s.get("run", "") for s in release["steps"])
 assert "gh release create" in runs and "--verify-tag" in runs, "the release is not made from the tag"
 for image in ("base", "full"):
     assert f"sbom-{image}.spdx.json" in runs, f"no SBOM of {image} is attached"
+assert "source:$GITHUB_REF_NAME" in runs, "the release notes do not name the source artifact"
 # Only the release job writes contents.
-for name in ("test", "base", "full", "sbom"):
+for name in ("test", "base", "full", "sbom", "source"):
     perms = jobs[name].get("permissions", {})
     assert perms.get("contents", "read") == "read", f"{name} can write contents"
 
@@ -76,4 +101,12 @@ assert "--push" not in trial_text and "secrets." not in trial_text and "docker l
 assert "inputs.image" in trial_text and '"$IMAGE"' in trial_text, "the trial image is not passed through the environment"
 assert "${{ inputs" not in " ".join(s.get("run", "") for s in trial["jobs"]["build"]["steps"]), "the trial interpolates an input into a script"
 PY
+# The README says the first release creates the source package, which must be
+# as public as the images, or the source they offer cannot be fetched.
+publish=$(awk '/^## Publish the images$/ { on = 1; next } on && /^## / { exit } on' "$DEVENV_ROOT/README.md" | tr -s ' \n' '  ')
+for needle in 'The first release creates the package `source`' \
+    'it must be public whenever `base` and `full` are, or the source the images offer cannot be fetched'; do
+    grep -qF -e "$needle" <<<"$publish" || fail "the README's Publish section does not say: $needle"
+done
+
 echo "workflow test passed"

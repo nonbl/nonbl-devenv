@@ -94,6 +94,29 @@ Emscripten SDK @EMSDK_VERSION@
   compiler-rt (Apache-2.0 with LLVM exceptions) and mimalloc (MIT); their
   licence files are in /opt/emsdk/upstream/emscripten/system/lib.
 
+The source of Qt, of Emscripten and of emsdk, with every Fedora source RPM
+of this image, is published with each image tag at
+ghcr.io/nonbl/nonbl-devenv/source:<tag>. LLVM, Binaryen and Node.js, which
+emsdk installs prebuilt, and the ICU that the desktop Qt release bundles are
+under permissive licences, and their source is not carried there.
+
+fmt @FMT_VERSION@
+
+  fmt, the {fmt} formatting library, is copyright (c) 2012 - present,
+  Victor Zverovich and {fmt} contributors. It is built for WebAssembly from
+  its release archive
+  https://github.com/fmtlib/fmt/releases/download/@FMT_VERSION@/fmt-@FMT_VERSION@.zip
+  and installed in /opt/fmt-wasm; its source, unchanged, stays in
+  /opt/fmt-wasm/src. The licence is the MIT licence with an exception: code of
+  fmt that is embedded into a machine-code or binary form of a program built
+  with it may be redistributed in that form without the copyright and
+  permission notices. The text is /opt/fmt-wasm/src/LICENSE.
+
+  The library is static, so a program built with it contains the fmt code it
+  uses. With the environment of the Emscripten SDK sourced, it is built as
+  emcmake cmake -S /opt/fmt-wasm/src -B <build folder> -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_CXX_FLAGS=-fwasm-exceptions -sSUPPORT_LONGJMP=wasm -pthread" -DFMT_TEST=OFF -DFMT_DOC=OFF -DFMT_INSTALL=ON -DCMAKE_INSTALL_PREFIX=/opt/fmt-wasm
+  and then cmake --build and cmake --install on the build folder.
+
 The packages installed from the Fedora repositories carry their own licences,
 under /usr/share/licenses; /usr/share/doc/nonbl-devenv/NOTICE-fedora says where
 their source is.

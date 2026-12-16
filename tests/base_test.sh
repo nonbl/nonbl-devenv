@@ -71,8 +71,8 @@ tools_stage=$(awk '/^FROM / { on = ($0 ~ / AS base-tools$/) } on' <<<"$lines")
     fail "no stage base-tools from fedora:\${FEDORA_TAG}"
 grep -q '^FROM ' <<<"$(tail -n +2 <<<"$tools_stage")" && fail "the base-tools stage holds another FROM"
 base_stage=$(awk '/^FROM / { on = ($0 ~ / AS base$/) } on' <<<"$lines")
-[[ $base_stage == $'FROM base-tools AS base\nSHELL ["/bin/bash", "-o", "pipefail", "-c"]\nCOPY --chmod=0644 NOTICE-fedora.txt /usr/share/doc/nonbl-devenv/NOTICE-fedora\nCOPY environment/base.md /etc/devenv/environment.md'* ]] ||
-    fail "the base stage is not base-tools with the Fedora notice and the description of its environment: $base_stage"
+[[ $base_stage == $'FROM base-tools AS base\nSHELL ["/bin/bash", "-o", "pipefail", "-c"]\nCOPY --chmod=0644 NOTICE-base.txt /usr/share/doc/nonbl-devenv/NOTICE\nCOPY --chmod=0644 NOTICE-fedora.txt /usr/share/doc/nonbl-devenv/NOTICE-fedora\nCOPY environment/base.md /etc/devenv/environment.md'* ]] ||
+    fail "the base stage is not base-tools with the base notice, the Fedora notice and the description of its environment: $base_stage"
 [[ -z $(grep -Ev '^(FROM|SHELL|COPY) |^$' <<<"$base_stage") ]] ||
     fail "the base stage holds more than the description: $base_stage"
 stage=$tools_stage$'\n'$base_stage
@@ -104,13 +104,39 @@ for p in gcc gcc-c++ clang lld llvm compiler-rt libasan libubsan libtsan cmake n
     ccache git reuse clang-tools-extra gdb nodejs nodejs-npm mosquitto gcovr sudo \
     openssl-devel libsodium-devel libcurl-devel libicu-devel libpq-devel jemalloc-devel \
     brotli-devel zlib-ng-compat-devel pkgconf-pkg-config python3 python3-pyyaml jq curl \
-    openssh-clients fmt-devel gtest-devel gmock-devel; do
+    openssh-clients fmt-devel spdlog-devel gtest-devel gmock-devel; do
     grep -qxF "$p" <<<"$packages" || fail "the base stage installs no $p"
 done
 # The images carry Fedora 45's compilers and nothing older.
 ! grep -Eq '^(compat-|gcc-?[0-9]|gcc[0-9]|clang-?[0-9]|clang[0-9]|llvm-?[0-9])' <<<"$packages" ||
     fail "a versioned or compat compiler package is installed: $(grep -E '^(compat-|gcc-?[0-9]|clang-?[0-9]|llvm-?[0-9])' <<<"$packages")"
 ! grep -Eq 'apt(-get)?[[:space:]]+install' <<<"$stage" || fail "the base stage uses apt"
+
+# Fedora's simdjson-devel exports SIMDJSON_DEVELOPMENT_CHECKS to every program
+# that links it, so no stage installs it: the base-tools stage builds simdjson
+# itself. The words of every dnf line of the whole file are checked.
+! grep -E '(^|[ &;])dnf install ' <<<"$lines" | tr ' ' '\n' | grep -qxF simdjson-devel ||
+    fail "a stage installs simdjson-devel"
+simdjson_run=$(grep -E '^RUN .*github\.com/simdjson/simdjson/' <<<"$tools_stage" || true)
+[[ -n $simdjson_run ]] || fail "the base-tools stage has no RUN that builds simdjson from its release"
+[[ $(wc -l <<<"$simdjson_run") -eq 1 ]] || fail "the base-tools stage downloads simdjson in more than one RUN"
+for needle in 'curl -fsSL -o ' \
+    'https://github.com/simdjson/simdjson/archive/refs/tags/v${SIMDJSON_VERSION}.tar.gz' \
+    'sha256sum -c' '${SIMDJSON_SHA256}' bsdtar \
+    -DBUILD_SHARED_LIBS=ON -DSIMDJSON_DEVELOPMENT_CHECKS=OFF -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_INSTALL_PREFIX=/usr/local \
+    /usr/local/share/licenses/simdjson /etc/ld.so.conf.d/usr-local-lib64.conf ldconfig; do
+    grep -qF -e "$needle" <<<"$simdjson_run" || fail "the simdjson RUN lacks $needle"
+done
+for licence in LICENSE LICENSE-MIT; do
+    grep -qE "/$licence( |\$)" <<<"$simdjson_run" ||
+        fail "the simdjson RUN does not install $licence"
+done
+# The loader finds libsimdjson.so under /usr/local/lib64 once its folder is
+# listed and the cache is rebuilt, in that order.
+[[ $simdjson_run == *"/usr/local/lib64"*"/etc/ld.so.conf.d/usr-local-lib64.conf"*"ldconfig"* ]] ||
+    fail "the simdjson RUN does not list /usr/local/lib64 for the loader, then run ldconfig"
+! grep -Eq 'cmake .*(FetchContent|DOWNLOAD)' <<<"$simdjson_run" || fail "the simdjson build fetches code"
 
 # No agent command-line tool: the words appear only in the label and in the
 # name of the home folder a dev container mounts the agent's state onto.
@@ -149,16 +175,19 @@ grep -qE '^RUN dnf install .* uv( .*)? && dnf clean all$' <<<"$tools_stage" || f
 # value of one does not rebuild them.
 lineno() { grep -nE "$1" <<<"$stage" | tail -n 1 | cut -d: -f1; }
 last_dnf=$(lineno '(^|[ &;])dnf install ')
-for key in QT_VERSION QT_COMMIT EMSDK_VERSION EMSDK_COMMIT QT_WASM_CONFIGURE AQTINSTALL_VERSION; do
+for key in SIMDJSON_VERSION SIMDJSON_SHA256 QT_VERSION QT_COMMIT EMSDK_VERSION EMSDK_COMMIT QT_WASM_CONFIGURE AQTINSTALL_VERSION; do
     at=$(lineno "^ARG $key(=.*)?\$")
     ((at > last_dnf)) || fail "ARG $key is declared before the layers that do not use it"
 done
 
-# Third-party hosts, by eye: the base stage names none (tests/full_test.sh
-# checks the hosts of the whole file). No private host, no registry, no token
-# anywhere in the file. The label that links the
-# image to its repository names a page, not a download.
-hosts=$(grep -v '^LABEL org.opencontainers.image.source=' <<<"$stage" | grep -oE '[a-z]+://[^/ "]+' | LC_ALL=C sort -u || true)
+# Third-party hosts, by eye: only the base-tools stage names one, the host of
+# the simdjson release (tests/full_test.sh checks the hosts of the whole file).
+# The base stage names none. No private host, no registry, no token anywhere in
+# the file. The label that links the image to its repository names a page, not
+# a download.
+hosts=$(grep -v '^LABEL org.opencontainers.image.source=' <<<"$tools_stage" | grep -oE '[a-z]+://[^/ "]+' | LC_ALL=C sort -u || true)
+[[ $hosts == "https://github.com" ]] || fail "the base-tools stage names hosts other than https://github.com: $hosts"
+hosts=$(grep -oE '[a-z]+://[^/ "]+' <<<"$base_stage" | LC_ALL=C sort -u || true)
 [[ -z $hosts ]] || fail "the base stage names a host: $hosts"
 ! grep -Eiq 'rai''cho|token|--password|docker login|REGISTRY' "$dockerfile" ||
     fail "the Dockerfile names a private host, a registry or a credential"
@@ -173,7 +202,9 @@ done
 
 # What the script is meant to check, as text.
 for needle in -std=c++23 -fsanitize=address -fsanitize=undefined -fsanitize=thread -fuse-ld=lld \
-    g++ clang++ claude opencode devcontainer.metadata /usr/bin/uv; do
+    g++ clang++ claude opencode devcontainer.metadata /usr/bin/uv \
+    simdjson spdlog /usr/local/lib64/libsimdjson.so SIMDJSON_DEVELOPMENT_CHECKS \
+    'find_package(simdjson CONFIG REQUIRED)' 'find_package(spdlog CONFIG REQUIRED)'; do
     grep -qF -e "$needle" "$smoke" || fail "the smoke script lacks $needle"
 done
 for m in "${mounts[@]}"; do
@@ -389,6 +420,30 @@ for s in base full; do
         fail "the stage $s does not install the Fedora notice"
 done
 
+# The notice of the base image: installed by the base stage as the notice, names
+# simdjson with the version versions.env pins, its holder, its licences, where
+# the licence files are and its source archive, points at the Fedora notice and
+# names nothing private.
+base_notice=$DEVENV_ROOT/NOTICE-base.txt
+[[ -f $base_notice ]] || fail "no NOTICE-base.txt"
+simdjson_version=$(sed -n 's/^SIMDJSON_VERSION=//p' "$versions")
+[[ -n $simdjson_version ]] || fail "versions.env pins no SIMDJSON_VERSION"
+[[ $(sed -n 's/^SIMDJSON_SHA256=//p' "$versions") =~ ^[0-9a-f]{64}$ ]] || fail "versions.env pins no SIMDJSON_SHA256 of 64 hex digits"
+for needle in simdjson "https://github.com/simdjson/simdjson" "$simdjson_version" "Daniel Lemire and contributors" \
+    "Apache-2.0" "MIT" /usr/local/share/licenses/simdjson/LICENSE /usr/local/share/licenses/simdjson/LICENSE-MIT \
+    "https://github.com/simdjson/simdjson/archive/refs/tags/v$simdjson_version.tar.gz" NOTICE-fedora; do
+    grep -qF -e "$needle" "$base_notice" || fail "the base notice lacks $needle"
+done
+! grep -Eiq 'rai''cho|git''ea|nonbl''-dev\b|nonbl''-ext|nonbl''-sdk|lib''nonbl' "$base_notice" || fail "the base notice names something private"
+# It is the base image's notice and the closing part of every other image's,
+# so its heading names the base image, as the full notice's names the full
+# image, and each piece of software it builds has an entry headed by its name.
+[[ $(head -n 1 "$base_notice") == 'nonbl-devenv, the base image' ]] ||
+    fail "the base notice is not headed 'nonbl-devenv, the base image': $(head -n 1 "$base_notice")"
+grep -qxF simdjson "$base_notice" || fail "the base notice has no entry headed simdjson"
+grep -qxF 'COPY --chmod=0644 NOTICE-base.txt /usr/share/doc/nonbl-devenv/NOTICE' <<<"$base_stage" ||
+    fail "the base stage does not install the base notice"
+
 # Section: licences. No installed package is under the AGPL.
 licdir=$work/lic
 mkdir -p "$licdir" "$work/doc"
@@ -413,6 +468,102 @@ printf '#!/bin/sh\nprintf "bash\\tGPL-3.0-or-later\\n"\n' >"$licdir/rpm"
 run_smoke HOME="$home" PATH="$licdir:$base_path" SMOKE_DOC_DIR="$work/doc" -- licences
 [[ $rc -ne 0 ]] || fail "licences passed with a Fedora notice that does not say where the source is"
 rm -rf "$licdir"
+
+# Section: libraries. A CMake project finds simdjson and spdlog by their
+# configs, builds, runs, and loads the shared simdjson of /usr/local; the
+# simdjson config carries no development checks; the loader's cache holds the
+# shared simdjson of /usr/local, for a program without CMake's RUNPATH. The
+# stubs stand for cmake, which builds a program that prints SMOKE_LIBS_OUT, for
+# ldd, and for ldconfig, whose cache lists STUB_LDCONFIG_PATH; the made-up
+# /usr/local is $localdir.
+libstubs=$work/libstubs
+localdir=$work/local
+mkdir -p "$libstubs"
+cat >"$libstubs/cmake" <<'STUB'
+#!/usr/bin/env bash
+if [[ $1 == --build ]]; then
+    [[ ${SMOKE_CMAKE_FAIL:-} != build ]] || { echo "ninja: build stopped" >&2; exit 1; }
+    mkdir -p "$2"
+    printf '#!/usr/bin/env bash\necho "%s"\n' "${SMOKE_LIBS_OUT-devenv libraries 1}" >"$2/libraries"
+    chmod +x "$2/libraries"
+    exit 0
+fi
+[[ ${SMOKE_CMAKE_FAIL:-} != configure ]] || { echo "Could not find a package configuration file provided by simdjson" >&2; exit 1; }
+exit 0
+STUB
+cat >"$libstubs/ldd" <<'STUB'
+#!/usr/bin/env bash
+printf '\tlibsimdjson.so.31 => %s (0x00007f)\n\tlibc.so.6 => /lib64/libc.so.6 (0x00007f)\n' \
+    "${STUB_LDD_PATH-/usr/local/lib64/libsimdjson.so.31}"
+STUB
+cat >"$libstubs/ldconfig" <<'STUB'
+#!/usr/bin/env bash
+[[ $* == -p ]] || exit 1
+[[ -z ${STUB_LDCONFIG_FAIL:-} ]] || exit 1
+echo "1234 libs found in cache \`/etc/ld.so.cache'"
+for i in $(seq 1 2000); do
+    printf '\tlibfiller%s.so.1 (libc6,x86-64) => /usr/lib64/libfiller%s.so.1\n' "$i" "$i"
+done
+[[ -z ${STUB_LDCONFIG_PATH-/usr/local/lib64/libsimdjson.so.31} ]] ||
+    printf '\tlibsimdjson.so.31 (libc6,x86-64) => %s\n' "${STUB_LDCONFIG_PATH-/usr/local/lib64/libsimdjson.so.31}"
+STUB
+chmod +x "$libstubs/cmake" "$libstubs/ldd" "$libstubs/ldconfig"
+reset_local() {
+    rm -rf "$localdir"
+    mkdir -p "$localdir/lib64/cmake/simdjson" "$localdir/share/licenses/simdjson"
+    printf 'set(simdjson_VERSION 4.6.4)\n' >"$localdir/lib64/cmake/simdjson/simdjson-config.cmake"
+    printf 'licence\n' >"$localdir/share/licenses/simdjson/LICENSE"
+    printf 'licence\n' >"$localdir/share/licenses/simdjson/LICENSE-MIT"
+}
+run_libraries() { run_smoke PATH="$libstubs:$base_path" SMOKE_LOCAL_DIR="$localdir" "$@" -- libraries; }
+reset_local
+run_libraries
+[[ $rc -eq 0 ]] || fail "libraries with a good image: exit $rc: $(<"$work/err") $(<"$work/out")"
+run_libraries SMOKE_CMAKE_FAIL=configure
+[[ $rc -ne 0 ]] || fail "libraries passed although the configure failed"
+grep -qF -e simdjson -e configure "$work/err" || fail "the failure does not say the configure failed"
+run_libraries SMOKE_CMAKE_FAIL=build
+[[ $rc -ne 0 ]] || fail "libraries passed although the build failed"
+run_libraries SMOKE_LIBS_OUT=wrong
+[[ $rc -ne 0 ]] || fail "libraries passed although the program printed the wrong output"
+# The program must load the simdjson of /usr/local, not another.
+run_libraries STUB_LDD_PATH=/usr/lib64/libsimdjson.so.31
+[[ $rc -ne 0 ]] || fail "libraries passed with a simdjson that is not /usr/local's"
+grep -qF /usr/local/lib64/libsimdjson.so "$work/err" || fail "the failure does not name /usr/local/lib64/libsimdjson.so"
+run_libraries STUB_LDD_PATH=
+[[ $rc -ne 0 ]] || fail "libraries passed with an empty ldd path"
+# The loader's cache must hold the simdjson of /usr/local: a program built
+# without CMake's RUNPATH finds it only there.
+run_libraries STUB_LDCONFIG_PATH=/usr/lib64/libsimdjson.so.31
+[[ $rc -ne 0 ]] || fail "libraries passed with a loader cache that holds another simdjson"
+grep -qF "loader's cache does not hold /usr/local/lib64/libsimdjson.so" "$work/err" ||
+    fail "the failure does not say the loader's cache lacks /usr/local/lib64/libsimdjson.so: $(<"$work/err")"
+run_libraries STUB_LDCONFIG_PATH=
+[[ $rc -ne 0 ]] || fail "libraries passed with a loader cache that holds no simdjson"
+run_libraries STUB_LDCONFIG_FAIL=1
+[[ $rc -ne 0 ]] || fail "libraries passed although ldconfig -p fails"
+# A config that carries the development checks fails.
+printf 'target_compile_definitions(simdjson INTERFACE SIMDJSON_DEVELOPMENT_CHECKS)\n' \
+    >"$localdir/lib64/cmake/simdjson/simdjsonTargets.cmake"
+run_libraries
+[[ $rc -ne 0 ]] || fail "libraries passed with a simdjson config that sets SIMDJSON_DEVELOPMENT_CHECKS"
+grep -qF SIMDJSON_DEVELOPMENT_CHECKS "$work/err" || fail "the failure does not name SIMDJSON_DEVELOPMENT_CHECKS"
+# Neither a missing config folder nor a missing licence file passes.
+reset_local
+rm -rf "$localdir/lib64/cmake/simdjson"
+run_libraries
+[[ $rc -ne 0 ]] || fail "libraries passed with no simdjson config folder"
+for licence in LICENSE LICENSE-MIT; do
+    reset_local
+    rm "$localdir/share/licenses/simdjson/$licence"
+    run_libraries
+    [[ $rc -ne 0 ]] || fail "libraries passed without the simdjson $licence"
+    grep -qF "$licence" "$work/err" || fail "the failure does not name $licence"
+done
+# No cmake fails it.
+reset_local
+run_smoke PATH="$base_path" SMOKE_LOCAL_DIR="$localdir" -- libraries
+[[ $rc -ne 0 ]] || fail "libraries passed with no cmake"
 
 # Section: label. DEVCONTAINER_METADATA carries the image's label.
 good=$(jq -c . "$metadata")
@@ -454,3 +605,13 @@ for s in full; do
         fail "the stage $s does not write environment/$s.md, then base.md, to $desc"
     [[ -f $DEVENV_ROOT/environment/$s.md ]] || fail "no environment/$s.md"
 done
+# The base description says how each library is found: simdjson, in
+# /usr/local, by its CMake package configuration only, since Fedora's
+# pkg-config does not search /usr/local; the list found with find_package or
+# pkg-config does not name it.
+base_desc=$(tr -s ' \n' '  ' <"$DEVENV_ROOT/environment/base.md")
+grep -qF 'simdjson is a shared library in `/usr/local`, built without development checks, and found with `find_package` only:' <<<"$base_desc" ||
+    fail "environment/base.md does not say simdjson is found with find_package only"
+pkgconfig_list=$(grep -o 'found with `find_package` or pkg-config[^.]*\.' <<<"$base_desc" || true)
+[[ -n $pkgconfig_list ]] || fail "environment/base.md has no list of the libraries found with find_package or pkg-config"
+! grep -qF simdjson <<<"$pkgconfig_list" || fail "environment/base.md lists simdjson among the libraries pkg-config finds"

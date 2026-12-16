@@ -16,6 +16,10 @@
 #             Qt version it was built and runs with, which must be QT_VERSION,
 #             and shows that its scene loads and renders and that Svg, the
 #             image formats, WebSockets and the shader baker work.
+#   fmt       qt-cmake, the desktop one on PATH, finds Fedora's fmt
+#             (/usr/lib64/cmake/fmt) and not the fmt built for WebAssembly: a
+#             project that asks for find_package(fmt 11.1 CONFIG REQUIRED) is
+#             configured, and its fmt_DIR is Fedora's.
 #   libs      the libraries the Qt host tool qsb and libQt6Gui load are all
 #             found (ldd reports none missing): the GUI libraries of the
 #             qt-desktop stage are installed.
@@ -130,6 +134,35 @@ qt() {
             bad "the sample does not report $fact: $(tr '\n' ' ' <<<"$out")"
         fi
     done
+}
+
+# Fedora's fmt package configuration, which a desktop build finds.
+fedora_fmt=/usr/lib64/cmake/fmt
+
+fmt_section() {
+    local qtcmake
+    if ! qtcmake=$(command -v qt-cmake); then
+        bad "qt-cmake is not on PATH"
+        return
+    fi
+    local src=$work/fmt-sample build=$work/fmt-build found
+    mkdir -p "$src"
+    cat >"$src/CMakeLists.txt" <<'CMAKE'
+cmake_minimum_required(VERSION 3.21)
+project(devenv-fmt-desktop LANGUAGES CXX)
+
+find_package(fmt 11.1 CONFIG REQUIRED)
+CMAKE
+    if ! "$qtcmake" -S "$src" -B "$build" -G Ninja >"$work/fmt.log" 2>&1; then
+        bad "qt-cmake does not configure a project that finds fmt: $(tail -n 8 "$work/fmt.log")"
+        return
+    fi
+    found=$(sed -n 's/^fmt_DIR:PATH=//p' "$build/CMakeCache.txt" 2>/dev/null)
+    if [[ $found == "$fedora_fmt" ]]; then
+        ok "qt-cmake finds Fedora's fmt in $fedora_fmt"
+    else
+        bad "qt-cmake finds fmt in '$found', not Fedora's $fedora_fmt"
+    fi
 }
 
 libs() {
@@ -319,10 +352,11 @@ user_section() {
 }
 
 sections=("$@")
-((${#sections[@]} > 0)) || sections=(qt libs modules notice licenses tools user)
+((${#sections[@]} > 0)) || sections=(qt fmt libs modules notice licenses tools user)
 for section in "${sections[@]}"; do
     case $section in
     qt) qt ;;
+    fmt) fmt_section ;;
     libs) libs ;;
     modules) modules ;;
     notice) notice ;;

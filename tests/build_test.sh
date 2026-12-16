@@ -607,17 +607,22 @@ scan_tree() { # scan_tree <root> <file list: NUL-separated on stdin>
         ! grep -qF -- "$token" "$root/$f" || fail "$f holds the test's token"
         # The hex strings a file may hold are a pinned commit, in versions.env,
         # on a line of exactly the shape KEY=<40 lower-case hex> for one of two
-        # keys (the qt5 and emsdk commits), and an image digest, in the publish
-        # workflow.
+        # keys (the qt5 and emsdk commits), the checksums of the simdjson and fmt
+        # archives, in versions.env, on a line of exactly the shape
+        # <KEY>=<64 lower-case hex> for one of two keys (SIMDJSON_SHA256 and
+        # FMT_SHA256), and the image digests, in the publish workflow.
         # The filtered text is held in a variable: a pipe that closes early
         # would turn a failing writer into a pass.
         if [[ $f == versions.env ]]; then
-            rest=$(grep -v -e '^\(QT_COMMIT\|EMSDK_COMMIT\)=[0-9a-f]\{40\}$' "$root/$f" || true)
+            rest=$(grep -v -e '^\(QT_COMMIT\|EMSDK_COMMIT\)=[0-9a-f]\{40\}$' -e '^\(SIMDJSON_SHA256\|FMT_SHA256\)=[0-9a-f]\{64\}$' "$root/$f" || true)
             if grep -qE '[0-9a-fA-F]{32,}' <<<"$rest"; then fail "$f holds a long hex string"; fi
         elif [[ $f == .github/workflows/publish.yml ]]; then
-            # The other is the digest the Syft image is pinned by, on a line of
-            # exactly the shape SYFT_IMAGE: ghcr.io/anchore/syft:v<version>@sha256:<64 lower-case hex>.
-            rest=$(grep -v -e '^      SYFT_IMAGE: ghcr\.io/anchore/syft:v[0-9.]*@sha256:[0-9a-f]\{64\}$' "$root/$f" || true)
+            # The others are the digests the Syft and ORAS images are pinned
+            # by, each on a line of exactly the shape
+            # SYFT_IMAGE: ghcr.io/anchore/syft:v<version>@sha256:<64 lower-case hex>
+            # ORAS_IMAGE: ghcr.io/oras-project/oras:v<version>@sha256:<64 lower-case hex>
+            rest=$(grep -v -e '^      SYFT_IMAGE: ghcr\.io/anchore/syft:v[0-9.]*@sha256:[0-9a-f]\{64\}$' \
+                -e '^      ORAS_IMAGE: ghcr\.io/oras-project/oras:v[0-9.]*@sha256:[0-9a-f]\{64\}$' "$root/$f" || true)
             if grep -qE '[0-9a-fA-F]{32,}' <<<"$rest"; then fail "$f holds a long hex string"; fi
         elif grep -qE '[0-9a-fA-F]{32,}' "$root/$f"; then
             fail "$f holds a long hex string"
@@ -642,6 +647,7 @@ mkdir -p "$guard_root"
 cp "$DEVENV_ROOT/build.sh" "$DEVENV_ROOT/versions.env" "$guard_root/"
 hex48=0123456789abcdef0123456789abcdef0123456789abcdef
 hex64=${hex48}0123456789abcdef
+hex40=${hex48:0:40}
 guard_passes() { # guard_passes <file...>: scan_tree over these files of guard_root
     (printf '%s\0' "$@" | scan_tree "$guard_root") >/dev/null 2>&1
 }
@@ -654,8 +660,9 @@ for planted in small.txt big.txt big-last.txt; do
         fail "the guard passes a $planted with a token-like hex string"
 done
 cp "$guard_root/build.sh" "$guard_root/build.sh.orig"
-# A 64-digit checksum line is excepted nowhere: not in build.sh, not in another
-# file, not in versions.env.
+# A 64-digit checksum line is excepted nowhere but the lines SIMDJSON_SHA256 and
+# FMT_SHA256 of versions.env: not in build.sh, not in another file, not under
+# another key.
 printf 'SOME_SHA256=%s\n' "$hex64" >>"$guard_root/build.sh"
 ! guard_passes build.sh versions.env ||
     fail "the guard passes a checksum line in build.sh"
@@ -667,9 +674,31 @@ printf 'SOME_SHA256=%s\n' "$hex64" >>"$guard_root/versions.env"
 ! guard_passes build.sh versions.env ||
     fail "the guard passes a checksum line in versions.env"
 sed -i '$d' "$guard_root/versions.env"
+# Each of the two keys takes 64 hex digits in versions.env, nowhere else, and no
+# other shape.
+for key in SIMDJSON_SHA256 FMT_SHA256; do
+    sed -i "/^$key=/d" "$guard_root/versions.env"
+    printf '%s=%s\n' "$key" "$hex64" >>"$guard_root/versions.env"
+    guard_passes build.sh versions.env || fail "the guard rejects a $key line in versions.env"
+    sed -i '$d' "$guard_root/versions.env"
+    printf '%s=%s\n' "$key" "$hex64" >>"$guard_root/build.sh"
+    ! guard_passes build.sh versions.env || fail "the guard passes a $key line outside versions.env"
+    cp "$guard_root/build.sh.orig" "$guard_root/build.sh"
+    for shaped in "$key=${hex64}0" "$key=${hex64} " "${key,,}=$hex64" "$key=${hex64^^}" "$key=$hex40" "OTHER_SHA256=$hex64"; do
+        printf '%s\n' "$shaped" >>"$guard_root/versions.env"
+        ! guard_passes build.sh versions.env || fail "the guard passes the line '$shaped'"
+        sed -i '$d' "$guard_root/versions.env"
+    done
+done
+# A key that only contains the name of one is not excepted: the keys match
+# whole.
+for shaped in "FMT_SHA256X=$hex64" "XFMT_SHA256=$hex64" "SIMDJSON_SHA256_=$hex64" "FMT_SHA256SIMDJSON_SHA256=$hex64"; do
+    printf '%s\n' "$shaped" >>"$guard_root/versions.env"
+    ! guard_passes build.sh versions.env || fail "the guard passes the line '$shaped'"
+    sed -i '$d' "$guard_root/versions.env"
+done
 # The two commit keys take 40 hex digits in versions.env, nowhere else,
 # and no other shape or key.
-hex40=${hex48:0:40}
 for key in QT_COMMIT EMSDK_COMMIT; do
     printf '%s=%s\n' "$key" "$hex40" >>"$guard_root/versions.env"
     guard_passes build.sh versions.env || fail "the guard rejects a $key line in versions.env"
@@ -696,3 +725,19 @@ else
     root=$DEVENV_ROOT
 fi
 (cd "$root" && find . -type f -not -path './.git/*' -printf '%P\0') | scan_tree "$root"
+
+# The README's sentence on versions.env names what each of its keys pins, by
+# the key's first word, and says it holds SHA-256s; its image table says what
+# full builds for WebAssembly.
+readme=$DEVENV_ROOT/README.md
+holds=$(awk '/^`versions.env` holds/ { on = 1 } on && /^$/ { exit } on' "$readme" | tr -s ' \n' '  ')
+[[ -n $holds ]] || fail "the README has no paragraph on what versions.env holds"
+declare -A named=([FEDORA]=Fedora [QT]=Qt [EMSDK]=Emscripten [AQTINSTALL]=aqtinstall [SIMDJSON]=simdjson [FMT]=fmt)
+while IFS='=' read -r key _; do
+    [[ $key =~ ^[A-Z][A-Z0-9_]*$ ]] || continue
+    word=${named[${key%%_*}]:-}
+    [[ -n $word ]] || fail "build_test.sh does not know what $key pins"
+    grep -qw -- "$word" <<<"$holds" || fail "the README's sentence on versions.env does not name $word ($key)"
+done <"$DEVENV_ROOT/versions.env"
+grep -qF SHA-256 <<<"$holds" || fail "the README's sentence on versions.env does not say it holds SHA-256s"
+grep -E '^\| `full` \|' "$readme" | grep -qw fmt || fail "the README's image table does not say full builds fmt for WebAssembly"

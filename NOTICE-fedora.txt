@@ -13,7 +13,13 @@ from. The source RPM's name:
 
   rpm -q --qf '%{SOURCERPM}\n' <package>
 
-and the source RPM itself, from this image or any Fedora system:
+The source RPMs of every package of this image are published with each image
+tag, in the folder rpms of the artifact
+ghcr.io/nonbl/nonbl-devenv/source:<the image's tag>, fetched with
+
+  oras pull ghcr.io/nonbl/nonbl-devenv/source:<the image's tag>
+
+A source RPM can also be fetched from this image or any Fedora system:
 
   dnf download --source <package>
 

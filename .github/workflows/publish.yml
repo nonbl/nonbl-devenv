@@ -3,8 +3,9 @@
 # SPDX-License-Identifier: Apache-2.0
 
 # Publishes the base and full images to the GitHub Container Registry when a
-# version tag is pushed: ghcr.io/nonbl/nonbl-devenv/base:<tag> and
-# ghcr.io/nonbl/nonbl-devenv/full:<tag>.
+# version tag is pushed, ghcr.io/nonbl/nonbl-devenv/base:<tag> and
+# ghcr.io/nonbl/nonbl-devenv/full:<tag>, with the source the licences of what
+# they ship require, ghcr.io/nonbl/nonbl-devenv/source:<tag>.
 name: Publish images
 
 on:
@@ -102,10 +103,61 @@ jobs:
           path: sbom-*.spdx.json
           if-no-files-found: error
 
+  # The source the licences of both images' contents require, which sources.sh
+  # collects from the pushed images, published beside them as one artifact, one layer per file.
+  # The GPL-2.0 and the LGPL-2.1 count source offered from the same place as the
+  # binary, and the registry stores a file that is unchanged between releases
+  # once. ORAS, third-party code, is pinned by digest, and its container gets the
+  # registry login, read-only, and the collected files, read-only.
+  source:
+    needs: [base, full]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      ORAS_IMAGE: ghcr.io/oras-project/oras:v1.4.0@sha256:5fabb4e523de1781443c227fca62782a51aeacd044413c07f54dc64935d7f013
+    steps:
+      - uses: actions/checkout@v4
+      # The full image and the source of both images are far more than the
+      # runner's free disk.
+      - name: Free disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache
+          df -h /
+      - name: Log in to the registry
+        run: echo "$GITHUB_TOKEN" | docker login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Collect the source
+        run: ./sources.sh --tag "$GITHUB_REF_NAME" --out source --engine docker
+      # Each file is a layer, its media type by its kind; a file of another kind
+      # fails the step.
+      - name: Push the source
+        run: |
+          cd source
+          files=()
+          while IFS= read -r -d '' file; do
+            file=${file#./}
+            case $file in
+              rpms/*.src.rpm) files+=("$file:application/x-rpm") ;;
+              *.tar) files+=("$file:application/x-tar") ;;
+              *.tar.gz) files+=("$file:application/gzip") ;;
+              *.zip) files+=("$file:application/zip") ;;
+              SOURCES.tsv) files+=("$file:text/tab-separated-values") ;;
+              *) echo "no media type for $file" >&2; exit 1 ;;
+            esac
+          done < <(find . -type f -print0 | LC_ALL=C sort -z)
+          docker run --rm --user "$(id -u):$(id -g)" \
+            -v "$HOME/.docker/config.json:/auth/config.json:ro" -v "$PWD:/workspace:ro" -w /workspace \
+            "$ORAS_IMAGE" push --registry-config /auth/config.json \
+            --artifact-type application/vnd.nonbl.devenv.source.v1 \
+            "$DEVENV_REGISTRY/source:$GITHUB_REF_NAME" "${files[@]}"
+
   # The release of the tag, with the SBOMs. It is the only job that writes
   # contents, and it runs no code but the GitHub CLI.
   release:
-    needs: sbom
+    needs: [sbom, source]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -117,7 +169,7 @@ jobs:
         run: |
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "$GITHUB_REF_NAME" \
-            --notes "The base and full images, ghcr.io/nonbl/nonbl-devenv/<image>:$GITHUB_REF_NAME. The SBOM of each is attached." \
+            --notes "The base and full images, ghcr.io/nonbl/nonbl-devenv/<image>:$GITHUB_REF_NAME. The SBOM of each is attached. The source their licences require is ghcr.io/nonbl/nonbl-devenv/source:$GITHUB_REF_NAME, fetched with oras pull." \
             sbom-base.spdx.json sbom-full.spdx.json
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}

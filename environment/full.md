@@ -18,6 +18,12 @@ configures with `/opt/qt-wasm/qtbase/bin/qt-cmake`. Emscripten builds the
 system libraries a link needs into its cache the first time, so a first link
 is slow.
 
+fmt for WebAssembly is at `/opt/fmt-wasm`, with its source in
+`/opt/fmt-wasm/src`, built with the same exception, longjmp and thread flags as
+Qt. The WebAssembly `qt-cmake` finds it through `qt.toolchain.extra.cmake`
+beside its toolchain, so `find_package(fmt CONFIG)` in a project it configures
+needs no prefix of its own. The desktop `qt-cmake` finds Fedora's fmt.
+
 Qt for WebAssembly is used under the GPL-3.0, not the LGPL, and links into
 the program statically: a WebAssembly build given to others is subject to the
 GPL-3.0 unless a commercial Qt licence covers it.

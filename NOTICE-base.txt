@@ -1,0 +1,19 @@
+nonbl-devenv, the base image
+
+Every image of nonbl-devenv is built on the base image, which builds the
+software named below from source.
+
+simdjson
+  Upstream:   https://github.com/simdjson/simdjson
+  Version:    4.6.4
+  Copyright:  Daniel Lemire and contributors
+  Licence:    Apache-2.0 or MIT, at the user's choice
+  Licences:   /usr/local/share/licenses/simdjson/LICENSE (Apache-2.0)
+              /usr/local/share/licenses/simdjson/LICENSE-MIT (MIT)
+  Source:     https://github.com/simdjson/simdjson/archive/refs/tags/v4.6.4.tar.gz
+
+simdjson is built from that archive, unchanged, as a shared library in
+/usr/local.
+
+The Fedora packages of this image are described in NOTICE-fedora, in this
+folder.

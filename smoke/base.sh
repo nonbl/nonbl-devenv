@@ -16,6 +16,11 @@
 #               under the address, undefined and thread sanitizers and linked
 #               with lld.
 #   tools       the build, lint and test tools each run and report a version.
+#   libraries   a CMake project finds simdjson and spdlog by their configs,
+#               builds and runs, and loads the shared simdjson of /usr/local,
+#               which the loader's cache holds too, whose config carries no
+#               SIMDJSON_DEVELOPMENT_CHECKS and whose licence files are
+#               installed.
 #   user        the image's user, sudo, uv, the tools folder
 #               on PATH.
 #   mounts      each home path a dev container mounts onto is a directory of the image's
@@ -33,7 +38,8 @@
 #   docker run --rm -v "$PWD/smoke:/smoke:ro" \
 #       -e "DEVCONTAINER_METADATA=$label" base:f45 bash /smoke/base.sh
 #
-# SMOKE_USER names the image's user (default dev). The exit status is non-zero
+# SMOKE_USER names the image's user (default dev); SMOKE_LOCAL_DIR names the
+# folder simdjson is installed under (default /usr/local). The exit status is non-zero
 # when any check failed; every failed check is named on standard error.
 set -uo pipefail
 
@@ -181,6 +187,91 @@ tools() {
     fi
 }
 
+libraries() {
+    local dir=$work/libraries local_dir=${SMOKE_LOCAL_DIR:-/usr/local}
+    local cmake_dir=$local_dir/lib64/cmake/simdjson licences=$local_dir/share/licenses/simdjson
+    local loaded=/usr/local/lib64/libsimdjson.so out file
+    mkdir -p "$dir"
+    cat >"$dir/CMakeLists.txt" <<'CMAKE'
+cmake_minimum_required(VERSION 3.25)
+project(devenv_libraries CXX)
+find_package(simdjson CONFIG REQUIRED)
+find_package(spdlog CONFIG REQUIRED)
+add_executable(libraries main.cpp)
+target_compile_features(libraries PRIVATE cxx_std_23)
+target_link_libraries(libraries PRIVATE simdjson::simdjson spdlog::spdlog)
+CMAKE
+    cat >"$dir/main.cpp" <<'CPP'
+#include <simdjson.h>
+#include <spdlog/spdlog.h>
+
+#include <cstdint>
+#include <string_view>
+
+int main() {
+    simdjson::ondemand::parser parser;
+    const simdjson::padded_string json{std::string_view{R"({"a":1})"}};
+    auto doc = parser.iterate(json);
+    const std::int64_t a = doc["a"].get_int64().value();
+    spdlog::set_pattern("%v");
+    spdlog::info("devenv libraries {}", a);
+    return 0;
+}
+CPP
+    if ! command -v cmake >/dev/null; then
+        bad "cmake is not on PATH"
+        return
+    fi
+    if ! cmake -S "$dir" -B "$dir/build" -DCMAKE_BUILD_TYPE=Release >"$dir/configure.log" 2>&1; then
+        bad "libraries: the CMake project does not find simdjson and spdlog: $(tail -n 5 "$dir/configure.log")"
+        return
+    fi
+    if ! cmake --build "$dir/build" >"$dir/build.log" 2>&1; then
+        bad "libraries: the CMake project does not build: $(tail -n 5 "$dir/build.log")"
+        return
+    fi
+    if ! out=$("$dir/build/libraries" 2>"$dir/run.err"); then
+        bad "libraries: the program fails: $(head -n 5 "$dir/run.err")"
+    elif [[ $out != "devenv libraries 1" ]]; then
+        bad "libraries: the program printed '$out'"
+    else
+        ok "a CMake project finds simdjson and spdlog, builds, and parses {\"a\":1}"
+    fi
+    if ldd "$dir/build/libraries" | grep -qF "$loaded"; then
+        ok "the program loads $loaded"
+    else
+        bad "the program does not load $loaded: $(ldd "$dir/build/libraries" | grep simdjson || echo 'no simdjson')"
+    fi
+    # The program above finds simdjson through the RUNPATH CMake gives a build
+    # tree; a program without one finds it through the loader's cache, to which
+    # the image's /etc/ld.so.conf.d entry adds /usr/local/lib64. The cache is
+    # read whole before it is searched, so that grep stopping at the first
+    # match cannot fail the listing.
+    local cache
+    if ! cache=$(ldconfig -p 2>&1); then
+        bad "ldconfig -p fails: $(head -n 3 <<<"$cache")"
+    elif grep -qF "$loaded" <<<"$cache"; then
+        ok "the loader's cache holds $loaded"
+    else
+        bad "the loader's cache does not hold $loaded: /usr/local/lib64 is not among the loader's folders"
+    fi
+    # Fedora's simdjson-devel would export the checks to every consumer.
+    if [[ ! -d $cmake_dir ]]; then
+        bad "the simdjson config folder is missing: $cmake_dir"
+    elif grep -rqF SIMDJSON_DEVELOPMENT_CHECKS "$cmake_dir"; then
+        bad "the simdjson config in $cmake_dir sets SIMDJSON_DEVELOPMENT_CHECKS"
+    else
+        ok "the simdjson config carries no SIMDJSON_DEVELOPMENT_CHECKS"
+    fi
+    for file in LICENSE LICENSE-MIT; do
+        if [[ -s $licences/$file ]]; then
+            ok "the simdjson $file is installed"
+        else
+            bad "the simdjson $file is missing: $licences/$file"
+        fi
+    done
+}
+
 user_section() {
     [[ $(id -un) == "$user" ]] && ok "runs as $user" || bad "runs as $(id -un), not $user"
     [[ $(id -u) -eq 1000 ]] && ok "uid 1000" || bad "uid is $(id -u), not 1000"
@@ -281,11 +372,12 @@ label() {
 }
 
 sections=("$@")
-((${#sections[@]} > 0)) || sections=(toolchains tools user mounts agents licences label)
+((${#sections[@]} > 0)) || sections=(toolchains tools libraries user mounts agents licences label)
 for section in "${sections[@]}"; do
     case $section in
     toolchains) toolchains ;;
     tools) tools ;;
+    libraries) libraries ;;
     user) user_section ;;
     mounts) mounts_section ;;
     agents) agents ;;

@@ -24,21 +24,30 @@
 #           environment and built to a .js and a .wasm, the .wasm being
 #           WebAssembly. It links every module the image builds: Quick, Svg,
 #           WebSockets and the shader baker.
+#   fmt     fmt for WebAssembly is FMT_VERSION, with its package configuration
+#           and the licence in its source, in /opt/fmt-wasm; and a project
+#           that calls fmt::format and asks for
+#           find_package(fmt 11.1 CONFIG REQUIRED) is configured with the
+#           WebAssembly qt-cmake under Emscripten's environment, without a
+#           prefix of its own and with QT_ADDITIONAL_PACKAGES_PREFIX_PATH
+#           unset, finds the fmt of /opt/fmt-wasm (its fmt_DIR), and is built
+#           to a .js and a .wasm, the .wasm being WebAssembly.
 #   notice  the notice names the Emscripten SDK of EMSDK_VERSION, says the
 #           WebAssembly Qt is in the image, and gives its source as the image
 #           holds it: /opt/qt-wasm itself when the folder above the prefix is
 #           Qt's build tree (it holds the git checkout, .git), else directions
 #           to the source and no claim that it is in the image.
 #
-# The values the image was built with come in the environment: QT_VERSION and
-# EMSDK_VERSION, which are lines of versions.env, so --env-file passes
-# them.
+# The values the image was built with come in the environment: QT_VERSION,
+# EMSDK_VERSION and FMT_VERSION, which are lines of versions.env, so --env-file
+# passes them.
 #
 #   docker run --rm --env-file versions.env \
 #       -v "$PWD/smoke:/smoke:ro" full:f45 bash /smoke/full-wasm.sh
 #
 # SMOKE_EMSDK names Emscripten's folder (default /opt/emsdk), SMOKE_QT_WASM the
-# WebAssembly Qt's prefix (default /opt/qt-wasm/qtbase) and SMOKE_DOC_DIR the
+# WebAssembly Qt's prefix (default /opt/qt-wasm/qtbase), SMOKE_FMT_WASM the
+# prefix of fmt for WebAssembly (default /opt/fmt-wasm) and SMOKE_DOC_DIR the
 # folder of the notice (default /usr/share/doc/nonbl-devenv). The exit status
 # is non-zero when any check failed; every failed check is named on standard
 # error.
@@ -46,6 +55,7 @@ set -uo pipefail
 
 emsdk=${SMOKE_EMSDK:-/opt/emsdk}
 qtwasm=${SMOKE_QT_WASM:-/opt/qt-wasm/qtbase}
+fmtwasm=${SMOKE_FMT_WASM:-/opt/fmt-wasm}
 docdir=${SMOKE_DOC_DIR:-/usr/share/doc/nonbl-devenv}
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 failures=0
@@ -212,6 +222,86 @@ qt_section() {
     fi
 }
 
+fmt_section() {
+    require FMT_VERSION || return
+    local config_dir=$fmtwasm/lib/cmake/fmt
+    if [[ ! -f $config_dir/fmt-config.cmake ]]; then
+        bad "fmt has no package configuration: $config_dir/fmt-config.cmake is missing"
+        return
+    fi
+    local version_file=$config_dir/fmt-config-version.cmake
+    if grep -qF "set(PACKAGE_VERSION \"$FMT_VERSION\")" "$version_file" 2>/dev/null; then
+        ok "fmt for WebAssembly is $FMT_VERSION"
+    else
+        bad "fmt for WebAssembly is not $FMT_VERSION: $version_file does not say so"
+    fi
+    # The source stays with its licence: it is part of the corresponding source
+    # of a program built with fmt.
+    if [[ -s $fmtwasm/src/LICENSE ]]; then
+        ok "the source of fmt is in $fmtwasm/src with its licence"
+    else
+        bad "the source of fmt has no licence: $fmtwasm/src/LICENSE is missing or empty"
+    fi
+    if [[ ! -x $qtwasm/bin/qt-cmake ]]; then
+        bad "the WebAssembly qt-cmake $qtwasm/bin/qt-cmake is missing"
+        return
+    fi
+    local src=$work/fmt-sample build=$work/fmt-wasm-build
+    mkdir -p "$src"
+    cat >"$src/CMakeLists.txt" <<'CMAKE'
+cmake_minimum_required(VERSION 3.21)
+project(devenv-fmt-smoke LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 23)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
+find_package(Qt6 REQUIRED COMPONENTS Core)
+find_package(fmt 11.1 CONFIG REQUIRED)
+
+qt_add_executable(fmt-smoke main.cpp)
+target_link_libraries(fmt-smoke PRIVATE Qt6::Core fmt::fmt)
+CMAKE
+    cat >"$src/main.cpp" <<'CPP'
+#include <fmt/format.h>
+
+#include <cstdio>
+
+int main() {
+    std::puts(fmt::format("{} {}", "fmt", 12).c_str());
+    return 0;
+}
+CPP
+    # The project gives no prefix of its own, and the configure runs with
+    # QT_ADDITIONAL_PACKAGES_PREFIX_PATH unset, so the hook beside the
+    # WebAssembly toolchain alone leads find_package to fmt.
+    if ! in_emsdk env -u QT_ADDITIONAL_PACKAGES_PREFIX_PATH "$qtwasm/bin/qt-cmake" -S "$src" -B "$build" -G Ninja \
+        >"$work/fmt.log" 2>&1; then
+        bad "the WebAssembly qt-cmake does not configure a project that finds fmt: $(tail -n 8 "$work/fmt.log")"
+        return
+    fi
+    local found
+    found=$(sed -n 's/^fmt_DIR:PATH=//p' "$build/CMakeCache.txt" 2>/dev/null)
+    if [[ $found == "$fmtwasm/lib/cmake/fmt" ]]; then
+        ok "the WebAssembly qt-cmake finds fmt in $fmtwasm/lib/cmake/fmt"
+    else
+        bad "the WebAssembly qt-cmake finds fmt in '$found', not in $fmtwasm/lib/cmake/fmt"
+    fi
+    if ! in_emsdk cmake --build "$build" >>"$work/fmt.log" 2>&1; then
+        bad "the project that uses fmt does not build for WebAssembly: $(tail -n 8 "$work/fmt.log")"
+        return
+    fi
+    if [[ -s $build/fmt-smoke.js ]]; then
+        ok "the project that uses fmt builds to fmt-smoke.js"
+    else
+        bad "the project that uses fmt leaves no fmt-smoke.js"
+    fi
+    if is_wasm "$build/fmt-smoke.wasm"; then
+        ok "the project that uses fmt builds to fmt-smoke.wasm, a WebAssembly module"
+    else
+        bad "the project that uses fmt leaves no fmt-smoke.wasm that is a WebAssembly module"
+    fi
+}
+
 notice_section() {
     require EMSDK_VERSION || return
     local file=$docdir/NOTICE needle
@@ -241,11 +331,12 @@ notice_section() {
 }
 
 sections=("$@")
-((${#sections[@]} > 0)) || sections=(emsdk qt notice)
+((${#sections[@]} > 0)) || sections=(emsdk qt fmt notice)
 for section in "${sections[@]}"; do
     case $section in
     emsdk) emsdk_section ;;
     qt) qt_section ;;
+    fmt) fmt_section ;;
     notice) notice_section ;;
     *)
         echo "full-wasm.sh: unknown section: $section" >&2

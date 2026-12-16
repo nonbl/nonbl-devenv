@@ -33,6 +33,7 @@ qt_commit=$(value QT_COMMIT)
 emsdk_version=$(value EMSDK_VERSION)
 emsdk_commit=$(value EMSDK_COMMIT)
 wasm_line=$(value QT_WASM_CONFIGURE)
+fmt_version=$(value FMT_VERSION)
 # init-repository also fetches qtlanguageserver, qtdeclarative's optional
 # dependency, which the six targets do not build; configure skips it, or the
 # install form's cmake --install . fails on its missing libraries.
@@ -42,6 +43,8 @@ modules=(qtbase qtdeclarative qtimageformats qtshadertools qtsvg qtwebsockets)
 
 [[ $emsdk_commit =~ ^[0-9a-f]{40}$ ]] || fail "EMSDK_COMMIT is not 40 lower-case hex digits: '$emsdk_commit'"
 [[ $qt_commit =~ ^[0-9a-f]{40}$ ]] || fail "QT_COMMIT is not 40 lower-case hex digits: '$qt_commit'"
+[[ $fmt_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "FMT_VERSION is not three numbers: '$fmt_version'"
+[[ $(value FMT_SHA256) =~ ^[0-9a-f]{64}$ ]] || fail "FMT_SHA256 is not 64 lower-case hex digits"
 
 # stage_text <Dockerfile> <stage>: the stage's logical lines (comment lines
 # dropped, continuations joined), from its FROM up to the next FROM.
@@ -83,6 +86,10 @@ check_structure() {
         { why="full does not copy /opt/emsdk, owned by dev, to the same path"; return 1; }
     grep -qxF 'COPY --from=qt-wasm /opt/qt-wasm /opt/qt-wasm' <<<"$full" ||
         { why="full does not copy /opt/qt-wasm to the same path"; return 1; }
+    # The desktop qt-cmake reads QT_ADDITIONAL_PACKAGES_PREFIX_PATH too, so no
+    # stage sets it: a desktop build would search the WebAssembly fmt first.
+    ! grep -v '^[[:space:]]*#' "$df" | grep -qF QT_ADDITIONAL_PACKAGES_PREFIX_PATH ||
+        { why="the Dockerfile sets QT_ADDITIONAL_PACKAGES_PREFIX_PATH, which the desktop qt-cmake reads too"; return 1; }
     ! grep -Eq 'emsdk install|init-repository|\./configure' <<<"$full" ||
         { why="full builds what the qt-wasm stage builds"; return 1; }
     grep -Eq '(^|[ &;])dnf install -y perl( |$)' <<<"$wasm" ||
@@ -99,7 +106,7 @@ check_structure() {
     # Each ARG right before the first RUN that uses it, with no RUN between.
     numbered=$(grep -n '' <<<"$wasm")
     for pair in EMSDK_VERSION:emsdk\ install EMSDK_COMMIT:emsdk\ install QT_VERSION:init-repository QT_COMMIT:init-repository \
-        QT_WASM_FORM:init-repository QT_WASM_CONFIGURE:./configure; do
+        QT_WASM_FORM:init-repository QT_WASM_CONFIGURE:./configure FMT_VERSION:emcmake FMT_SHA256:emcmake; do
         key=${pair%%:*}
         at=$(grep -E "^[0-9]+:ARG $key(=.*)?\$" <<<"$numbered" | cut -d: -f1)
         [[ -n $at ]] || { why="the qt-wasm stage does not declare ARG $key"; return 1; }
@@ -563,9 +570,180 @@ check_prune() {
     return 0
 }
 
+# check_fmt <Dockerfile>: fmt for WebAssembly. One RUN, after the pruning of the
+# precompiled headers, checks the format of FMT_VERSION and FMT_SHA256,
+# downloads the release archive of FMT_VERSION, checks it against FMT_SHA256
+# before unpacking it into /opt/fmt-wasm/src, which stays, configures it with
+# Emscripten's environment sourced (emcmake), in Release, with the exception,
+# longjmp and thread flags of the Qt build, installs it into /opt/fmt-wasm and
+# leaves neither the download nor the build folder. The same RUN writes
+# qt.toolchain.extra.cmake beside the WebAssembly Qt's toolchain, which must be
+# there: exactly the two lines that put /opt/fmt-wasm first among the prefixes
+# and the roots find_package searches. Nothing is written beside the desktop
+# Qt's toolchain.
+check_fmt() {
+    local df=$1 cmd v s a f got flags url text
+    text=$(stage_text "$df" qt-wasm)
+    [[ $(grep -cE '^RUN .*FMT_VERSION' <<<"$text") -eq 1 ]] || { why="the qt-wasm stage has not exactly one RUN that uses FMT_VERSION"; return 1; }
+    [[ $(grep -nE '^RUN ' <<<"$text" | grep -F -e 'cmake_pch' | cut -d: -f1) -lt \
+        $(grep -nE '^RUN ' <<<"$text" | grep -F -e 'FMT_VERSION' | cut -d: -f1) ]] ||
+        { why="the fmt RUN comes before the pruning of the precompiled headers"; return 1; }
+    cmd=$(run_text "$df" 'FMT_VERSION') || { why="no RUN builds fmt"; return 1; }
+    cmd=${cmd//\/opt\/fmt-wasm/$w/fmt-wasm}
+    cmd=${cmd//\/tmp\//$w/scratch/}
+    url="https://github.com/fmtlib/fmt/releases/download/$fmt_version/fmt-$fmt_version.zip"
+    # curl writes the archive to the file after -o; sha256sum -c compares the
+    # sum on its line with the sum of the archive; bsdtar unpacks a tree whose
+    # top folder --strip-components=1 removes into the folder after -C; emcmake
+    # needs Emscripten's environment and records its arguments, the prefix
+    # among them; cmake --install writes fmt's config into that prefix.
+    cat >"$w/stubs/curl" <<'STUB'
+#!/usr/bin/env bash
+printf 'curl %s\n' "$*" >>"$STUB_LOG"
+[[ -z ${STUB_CURL_FAIL-} ]] || exit 22
+out=
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+    [[ ${args[i]} == -o ]] && out=${args[i + 1]}
+done
+printf 'the fmt archive' >"$out"
+STUB
+    cat >"$w/stubs/sha256sum" <<STUB
+#!$(command -v bash)
+printf 'sha256sum %s\\n' "\$*" >>"\$STUB_LOG"
+read -r sum file
+[[ \$sum == "\$(printf '%s' 'the fmt archive' | $(command -v sha256sum) | cut -d' ' -f1)" ]] || { echo "\$file: FAILED" >&2; exit 1; }
+[[ -f \$file ]]
+STUB
+    cat >"$w/stubs/bsdtar" <<'STUB'
+#!/usr/bin/env bash
+printf 'bsdtar %s\n' "$*" >>"$STUB_LOG"
+dest=
+strip=
+args=("$@")
+for ((i = 0; i < ${#args[@]}; i++)); do
+    [[ ${args[i]} == -C ]] && dest=${args[i + 1]}
+    [[ ${args[i]} == --strip-components=* ]] && strip=${args[i]#*=}
+done
+[[ -n $dest && $strip == 1 && -z ${STUB_BSDTAR_FAIL-} ]] || exit 1
+mkdir -p "$dest"
+: >"$dest/CMakeLists.txt"
+[[ -n ${STUB_NO_LICENSE-} ]] || printf 'MIT\n' >"$dest/LICENSE"
+STUB
+    cat >"$w/stubs/emcmake" <<'STUB'
+#!/usr/bin/env bash
+printf 'emcmake sourced=%s\n' "${EMSDK_ENV_SOURCED-}" >>"$STUB_LOG"
+[[ -n ${EMSDK_ENV_SOURCED-} && -z ${STUB_EMCMAKE_FAIL-} ]] || exit 1
+prev=
+for a in "$@"; do
+    printf 'arg %s\n' "$a" >>"$STUB_LOG"
+    [[ $a != -DCMAKE_INSTALL_PREFIX=* ]] || printf '%s' "${a#*=}" >"$STUB_STATE"
+    [[ $prev != -B ]] || mkdir -p "$a"
+    prev=$a
+done
+[[ -f $STUB_STATE ]]
+STUB
+    cat >"$w/stubs/cmake" <<'STUB'
+#!/usr/bin/env bash
+printf 'cmake %s\n' "$*" >>"$STUB_LOG"
+[[ -z ${STUB_CMAKE_FAIL-} ]] || exit 1
+if [[ $1 == --install && -z ${STUB_NO_FMT_CONFIG-} ]]; then
+    prefix=$(<"$STUB_STATE")
+    mkdir -p "$prefix/lib/cmake/fmt"
+    : >"$prefix/lib/cmake/fmt/fmt-config.cmake"
+fi
+STUB
+    chmod +x "$w/stubs/curl" "$w/stubs/sha256sum" "$w/stubs/bsdtar" "$w/stubs/emcmake" "$w/stubs/cmake"
+    s=$(printf '%s' 'the fmt archive' | sha256sum | cut -d' ' -f1)
+    local toolchain_dir=$w/qt-wasm/qtbase/lib/cmake/Qt6 hook
+    hook=$toolchain_dir/qt.toolchain.extra.cmake
+    fresh() {
+        rm -rf "$w/fmt-wasm" "$w/scratch" "$w/fmt-state" "$w/emsdk" "$w/qt-wasm" "$w/Qt"
+        mkdir -p "$w/scratch" "$w/emsdk" "$toolchain_dir" "$w/Qt/$qt_version/gcc_64/lib/cmake/Qt6"
+        printf 'export EMSDK_ENV_SOURCED=1\n' >"$w/emsdk/emsdk_env.sh"
+        : >"$toolchain_dir/qt.toolchain.cmake"
+        : >"$w/Qt/$qt_version/gcc_64/lib/cmake/Qt6/qt.toolchain.cmake"
+    }
+    fresh
+    run_in_stubs "$cmd" QT_VERSION="$qt_version" FMT_VERSION="$fmt_version" FMT_SHA256="$s" STUB_STATE="$w/fmt-state"
+    [[ $rc -eq 0 ]] || { why="the fmt RUN fails with good values: $(<"$w/out") $(<"$w/stub.log")"; return 1; }
+    [[ $(grep -c '^curl ' "$w/stub.log") -eq 1 ]] && grep -qF -e " $url" "$w/stub.log" ||
+        { why="fmt is not downloaded once from $url: $(grep '^curl' "$w/stub.log")"; return 1; }
+    grep -qE '^curl -[a-zA-Z]*f[a-zA-Z]* ' "$w/stub.log" || { why="curl does not fail on an HTTP error: $(grep '^curl' "$w/stub.log")"; return 1; }
+    grep -q '^sha256sum -c' "$w/stub.log" || { why="the download is not checked with sha256sum -c"; return 1; }
+    [[ $(grep -n '^sha256sum' "$w/stub.log" | cut -d: -f1) -lt $(grep -n '^bsdtar' "$w/stub.log" | cut -d: -f1) ]] ||
+        { why="the archive is unpacked before its checksum is checked"; return 1; }
+    grep -qxF "bsdtar -xf $w/scratch/fmt.zip -C $w/fmt-wasm/src --strip-components=1" "$w/stub.log" ||
+        { why="the archive is not unpacked into /opt/fmt-wasm/src without its top folder: $(grep '^bsdtar' "$w/stub.log")"; return 1; }
+    grep -qxF 'emcmake sourced=1' "$w/stub.log" || { why="Emscripten's environment is not sourced before emcmake"; return 1; }
+    got=$(grep '^arg ' "$w/stub.log" | tr '\n' '|')
+    [[ $got == "arg cmake|"* ]] || { why="emcmake does not run cmake: $got"; return 1; }
+    [[ $(sed -n '/^arg -S$/{n;p}' "$w/stub.log") == "arg $w/fmt-wasm/src" ]] ||
+        { why="emcmake does not configure the source kept in /opt/fmt-wasm/src: $got"; return 1; }
+    for a in -DCMAKE_BUILD_TYPE=Release -DFMT_TEST=OFF -DFMT_DOC=OFF -DFMT_INSTALL=ON "-DCMAKE_INSTALL_PREFIX=$w/fmt-wasm"; do
+        grep -qxF "arg $a" "$w/stub.log" || { why="emcmake is not given $a: $got"; return 1; }
+    done
+    [[ $(grep -c '^arg -DCMAKE_CXX_FLAGS=' "$w/stub.log") -eq 1 ]] || { why="emcmake is not given exactly one -DCMAKE_CXX_FLAGS: $got"; return 1; }
+    flags=$(sed -n 's/^arg -DCMAKE_CXX_FLAGS=//p' "$w/stub.log")
+    for f in -fwasm-exceptions -sSUPPORT_LONGJMP=wasm -pthread; do
+        [[ " $flags " == *" $f "* ]] || { why="CMAKE_CXX_FLAGS lacks $f: '$flags'"; return 1; }
+    done
+    build=$(sed -n '/^arg -B$/{n;s/^arg //;p}' "$w/stub.log")
+    [[ -n $build && $(grep '^cmake ' "$w/stub.log") == $'cmake --build '"$build"$'\ncmake --install '"$build" ]] ||
+        { why="the configured build folder is not built then installed: $(grep -e '^cmake' "$w/stub.log")"; return 1; }
+    [[ -f $w/fmt-wasm/lib/cmake/fmt/fmt-config.cmake ]] || { why="fmt is not installed into /opt/fmt-wasm"; return 1; }
+    [[ -f $w/fmt-wasm/src/LICENSE && -f $w/fmt-wasm/src/CMakeLists.txt ]] || { why="the source is not kept in /opt/fmt-wasm/src"; return 1; }
+    [[ -z $(find "$w/scratch" -mindepth 1 -print -quit) ]] || { why="the download or the build folder is left behind: $(ls "$w/scratch")"; return 1; }
+    [[ -f $hook ]] || { why="no qt.toolchain.extra.cmake is written beside the WebAssembly toolchain"; return 1; }
+    printf 'list(PREPEND CMAKE_PREFIX_PATH %s/lib/cmake)\nlist(PREPEND CMAKE_FIND_ROOT_PATH %s)\n' \
+        "$w/fmt-wasm" "$w/fmt-wasm" >"$w/hook.want"
+    cmp -s "$hook" "$w/hook.want" ||
+        { why="qt.toolchain.extra.cmake does not hold exactly the two lines that prepend /opt/fmt-wasm: $(<"$hook")"; return 1; }
+    [[ -z $(find "$w/Qt" -name qt.toolchain.extra.cmake -print -quit) ]] ||
+        { why="a qt.toolchain.extra.cmake is written beside the desktop toolchain"; return 1; }
+    # A version that is not three numbers, or a checksum that is not 64
+    # lower-case hex digits, reaches no tool.
+    for v in "" 12.1 "12.1.0;touch\${IFS}pwned" ../12.1.0 "12.1.0 x" v12.1.0 12.1.0-rc1; do
+        fresh
+        run_in_stubs "$cmd" FMT_VERSION="$v" FMT_SHA256="$s" STUB_STATE="$w/fmt-state"
+        [[ $rc -ne 0 ]] || { why="the fmt RUN accepts the version '$v'"; return 1; }
+        [[ ! -s $w/stub.log ]] || { why="the fmt version '$v' reached a tool: $(<"$w/stub.log")"; return 1; }
+    done
+    for v in "" "${s:0:63}" "${s}0" "${s^^}" "${s:0:63}g" "$s x"; do
+        fresh
+        run_in_stubs "$cmd" FMT_VERSION="$fmt_version" FMT_SHA256="$v" STUB_STATE="$w/fmt-state"
+        [[ $rc -ne 0 ]] || { why="the fmt RUN accepts the checksum '$v'"; return 1; }
+        [[ ! -s $w/stub.log ]] || { why="the fmt checksum '$v' reached a tool: $(<"$w/stub.log")"; return 1; }
+    done
+    # An archive that does not match its checksum is never unpacked.
+    fresh
+    run_in_stubs "$cmd" FMT_VERSION="$fmt_version" FMT_SHA256="${s:0:63}0" STUB_STATE="$w/fmt-state"
+    [[ $rc -ne 0 ]] || { why="the fmt RUN passes for an archive that does not match its checksum"; return 1; }
+    ! grep -qE '^(bsdtar|emcmake)' "$w/stub.log" || { why="an archive that does not match its checksum is unpacked or built"; return 1; }
+    # A failing step, a source without its licence and an installation without
+    # fmt's config each fail the RUN.
+    for f in STUB_CURL_FAIL STUB_BSDTAR_FAIL STUB_EMCMAKE_FAIL STUB_CMAKE_FAIL STUB_NO_LICENSE STUB_NO_FMT_CONFIG; do
+        fresh
+        run_in_stubs "$cmd" FMT_VERSION="$fmt_version" FMT_SHA256="$s" STUB_STATE="$w/fmt-state" "$f=1"
+        [[ $rc -ne 0 ]] || { why="the fmt RUN passes although $f"; return 1; }
+    done
+    # Without Emscripten's environment script the RUN fails.
+    fresh
+    rm "$w/emsdk/emsdk_env.sh"
+    run_in_stubs "$cmd" FMT_VERSION="$fmt_version" FMT_SHA256="$s" STUB_STATE="$w/fmt-state"
+    [[ $rc -ne 0 ]] || { why="the fmt RUN passes without Emscripten's environment"; return 1; }
+    # Without the WebAssembly toolchain beside it, the hook would be included by
+    # nothing: the RUN fails.
+    fresh
+    rm "$toolchain_dir/qt.toolchain.cmake"
+    run_in_stubs "$cmd" FMT_VERSION="$fmt_version" FMT_SHA256="$s" STUB_STATE="$w/fmt-state"
+    [[ $rc -ne 0 ]] || { why="the fmt RUN passes without the WebAssembly toolchain"; return 1; }
+    return 0
+}
+
 check_all() { # check_all <Dockerfile>: sets why
     check_structure "$1" && check_emsdk "$1" && check_node "$1" && check_sources "$1" && check_configure "$1" &&
-        check_prune "$1"
+        check_prune "$1" && check_fmt "$1"
 }
 
 why=
@@ -662,6 +840,45 @@ mutates "the pruning deletes the CMakeFiles folders" "s|find /opt/qt-wasm -type 
 mutates "the pruning deletes the git history" "s|-name 'cmake_pch\*\.pch' -path '\*/CMakeFiles/\*' -delete|-name 'cmake_pch*.pch' -path '*/CMakeFiles/*' -delete -o -name .git -prune -exec rm -rf {} +|"
 mutates "the pruning does not check what is left" '/-print -quit/d'
 mutates "the pruning does not require qt-cmake" '/^RUN find \/opt\/qt-wasm -type f/,/^$/{/&& test -x/d}'
+
+mutates "the fmt RUN is missing" '/^RUN \[\[ "\$\{FMT_VERSION\}"/,/rm -rf \/tmp\/fmt\.zip/d'
+mutates "ARG FMT_VERSION is missing" '/^FROM qt-desktop AS qt-wasm$/,/^FROM qt-desktop AS full$/{/^ARG FMT_VERSION$/d}'
+mutates "ARG FMT_SHA256 is missing" '/^FROM qt-desktop AS qt-wasm$/,/^FROM qt-desktop AS full$/{/^ARG FMT_SHA256$/d}'
+mutates "a RUN lies between ARG FMT_SHA256 and the fmt RUN" 's|^ARG FMT_SHA256$|ARG FMT_SHA256\nRUN true|'
+mutates "fmt is downloaded from another host" 's|https://github.com/fmtlib/fmt/releases/download|https://example.invalid/fmt/releases/download|'
+mutates "another fmt version is downloaded" 's|download/\$\{FMT_VERSION\}/fmt-\$\{FMT_VERSION\}\.zip|download/12.0.0/fmt-12.0.0.zip|'
+mutates "the fmt download does not fail on an HTTP error" 's|curl -fsSL -o /tmp/fmt\.zip|curl -sSL -o /tmp/fmt.zip|'
+mutates "the fmt checksum is not checked" 's/^( *)&& echo "\$\{FMT_SHA256\}.*$/\1\&\& true \\/'
+mutates "the fmt archive is unpacked before its checksum is checked" '/^ *&& echo "\$\{FMT_SHA256\}/d; s/^( *&& bsdtar -xf \/tmp\/fmt\.zip .*)$/\1\n    \&\& echo "${FMT_SHA256}  \/tmp\/fmt.zip" | sha256sum -c - \\/'
+mutates "the fmt checksum format is not checked" 's|\[\[ "\$\{FMT_SHA256\}" =~ [^ ]+ \]\]|true|'
+mutates "the fmt version format is not checked" 's|\[\[ "\$\{FMT_VERSION\}" =~ [^ ]+ \]\]|true|'
+mutates "Emscripten's environment is not sourced for fmt" '/^FROM qt-desktop AS qt-wasm$/,/^FROM qt-desktop AS full$/{/^ARG FMT_SHA256$/,/^$/ s|&& source /opt/emsdk/emsdk_env\.sh||}'
+mutates "fmt is not configured with emcmake" 's|&& emcmake cmake |\&\& cmake |'
+mutates "fmt is built in Debug" '/^FROM qt-desktop AS qt-wasm$/,/^FROM qt-desktop AS full$/ s|-DCMAKE_BUILD_TYPE=Release|-DCMAKE_BUILD_TYPE=Debug|'
+mutates "fmt is built without wasm exceptions" 's|-fwasm-exceptions ||'
+mutates "fmt is built without wasm longjmp" 's|-sSUPPORT_LONGJMP=wasm ||'
+mutates "fmt is built without threads" 's|wasm -pthread"|wasm"|'
+mutates "fmt builds its tests" 's|-DFMT_TEST=OFF|-DFMT_TEST=ON|'
+mutates "fmt builds its documentation" 's|-DFMT_DOC=OFF|-DFMT_DOC=ON|'
+mutates "fmt is not installed" 's|-DFMT_INSTALL=ON|-DFMT_INSTALL=OFF|'
+mutates "fmt is installed into another prefix" 's|-DCMAKE_INSTALL_PREFIX=/opt/fmt-wasm|-DCMAKE_INSTALL_PREFIX=/usr/local|'
+mutates "fmt is installed into Emscripten's cache" 's|-DCMAKE_INSTALL_PREFIX=/opt/fmt-wasm|-DCMAKE_INSTALL_PREFIX=/opt/emsdk/upstream/emscripten/cache/sysroot|'
+mutates "the fmt source is not kept" 's|/opt/fmt-wasm/src|/tmp/fmt-src|g'
+mutates "the fmt archive's top folder is kept" '/^FROM qt-desktop AS qt-wasm$/,/^FROM qt-desktop AS full$/ s| --strip-components=1||'
+mutates "fmt is not installed by cmake" 's|&& cmake --install /tmp/fmt-build|\&\& true|'
+mutates "fmt's config is not required" '/&& test -f \/opt\/fmt-wasm\/lib\/cmake\/fmt\/fmt-config\.cmake/d'
+mutates "fmt's licence is not required" '/&& test -f \/opt\/fmt-wasm\/src\/LICENSE/d'
+mutates "the fmt download is left behind" 's|rm -rf /tmp/fmt\.zip /tmp/fmt-build|rm -rf /tmp/fmt-build|'
+mutates "the fmt build folder is left behind" 's|rm -rf /tmp/fmt\.zip /tmp/fmt-build|rm -rf /tmp/fmt.zip|'
+mutates "full sets QT_ADDITIONAL_PACKAGES_PREFIX_PATH" 's|^(COPY --from=qt-wasm /opt/fmt-wasm /opt/fmt-wasm)$|\1\nENV QT_ADDITIONAL_PACKAGES_PREFIX_PATH=/opt/fmt-wasm|'
+mutates "the toolchain hook is not written" '/^ *>\/opt\/qt-wasm\/qtbase\/lib\/cmake\/Qt6\/qt\.toolchain\.extra\.cmake \\$/d'
+mutates "the toolchain hook is written beside the desktop toolchain" 's|>/opt/qt-wasm/qtbase/lib/cmake/Qt6/qt\.toolchain\.extra\.cmake|>/opt/Qt/${QT_VERSION}/gcc_64/lib/cmake/Qt6/qt.toolchain.extra.cmake|'
+mutates "the toolchain hook lacks the root path" "/^ *'list\(PREPEND CMAKE_FIND_ROOT_PATH \/opt\/fmt-wasm\)' \\\\\$/d"
+mutates "the toolchain hook lacks the prefix path" "s|'list\(PREPEND CMAKE_PREFIX_PATH /opt/fmt-wasm/lib/cmake\)' ||"
+mutates "the toolchain hook names another prefix" 's|CMAKE_PREFIX_PATH /opt/fmt-wasm/lib/cmake|CMAKE_PREFIX_PATH /usr/local/lib/cmake|'
+mutates "the toolchain hook appends" 's|list\(PREPEND CMAKE_FIND_ROOT_PATH|list(APPEND CMAKE_FIND_ROOT_PATH|'
+mutates "the toolchain hook holds a third line" "s|'list\(PREPEND CMAKE_FIND_ROOT_PATH /opt/fmt-wasm\)'|& 'set(CMAKE_FIND_DEBUG_MODE ON)'|"
+mutates "the WebAssembly toolchain is not required" '/^ *&& test -f \/opt\/qt-wasm\/qtbase\/lib\/cmake\/Qt6\/qt\.toolchain\.cmake \\$/d'
 
 # --- nothing private -----------------------------------------------------------
 

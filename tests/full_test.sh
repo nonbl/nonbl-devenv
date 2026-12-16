@@ -110,16 +110,44 @@ for f in "$dockerfile" "$versions" "$notice_in" "$smoke" "$sample"/*; do
 done
 
 # Third-party hosts: the only hosts the Dockerfile names are the Qt sources'
-# (code.qt.io), the repository's own page (the image label) and GitHub's (emsdk). The desktop Qt comes from
-# the host aqtinstall knows.
+# (code.qt.io), the repository's own page (the image label) and GitHub's (emsdk,
+# simdjson and fmt). The desktop Qt comes from the host aqtinstall knows.
 hosts=$(grep -oE '[a-z]+://[^/ "]+' "$dockerfile" | sort -u || true)
 [[ $hosts == $'https://code.qt.io\nhttps://github.com' ]] || fail "the Dockerfile names other hosts: $hosts"
+
+# fmt for WebAssembly is built in the qt-wasm stage, with its source, and
+# copied to the same path. The WebAssembly qt-cmake finds it through the
+# toolchain hook the qt-wasm stage writes into /opt/qt-wasm, which the full
+# stage copies whole. No stage sets QT_ADDITIONAL_PACKAGES_PREFIX_PATH: the
+# desktop qt-cmake reads it too, and would search the WebAssembly fmt first.
+grep -qxF 'COPY --from=qt-wasm /opt/fmt-wasm /opt/fmt-wasm' <<<"$stage" ||
+    fail "the full stage does not copy /opt/fmt-wasm to the same path"
+grep -qxF 'COPY --from=qt-wasm /opt/qt-wasm /opt/qt-wasm' <<<"$stage" ||
+    fail "the full stage does not copy /opt/qt-wasm, with the toolchain hook, to the same path"
+! grep -qF QT_ADDITIONAL_PACKAGES_PREFIX_PATH <<<"$lines" ||
+    fail "the Dockerfile sets QT_ADDITIONAL_PACKAGES_PREFIX_PATH, which the desktop qt-cmake reads too"
+! grep -Eq 'emcmake|fmtlib|qt\.toolchain\.extra' <<<"$stage" || fail "the full stage builds, fetches or hooks fmt itself"
+# The smoke scripts check both qt-cmakes: the WebAssembly one finds fmt in
+# /opt/fmt-wasm with no prefix variable set, the desktop one Fedora's fmt.
+for needle in 'find_package(fmt' 'env -u QT_ADDITIONAL_PACKAGES_PREFIX_PATH' fmt_DIR; do
+    grep -qF -e "$needle" "$images/smoke/full-wasm.sh" || fail "smoke/full-wasm.sh does not name $needle"
+done
+for needle in 'find_package(fmt' fmt_DIR /usr/lib64/cmake/fmt; do
+    grep -qF -e "$needle" "$images/smoke/full-desktop.sh" || fail "smoke/full-desktop.sh does not name $needle"
+done
+# The image's description says how each qt-cmake finds fmt.
+grep -qF qt.toolchain.extra.cmake "$images/environment/full.md" ||
+    fail "environment/full.md does not say the WebAssembly qt-cmake finds fmt through qt.toolchain.extra.cmake"
+grep -qF "The desktop \`qt-cmake\` finds Fedora's fmt." "$images/environment/full.md" ||
+    fail "environment/full.md does not say the desktop qt-cmake finds Fedora's fmt"
+! grep -qF QT_ADDITIONAL_PACKAGES_PREFIX_PATH "$images/environment/full.md" ||
+    fail "environment/full.md names QT_ADDITIONAL_PACKAGES_PREFIX_PATH, which the image does not set"
 
 # Each ARG sits right before the first instruction that uses it: after the last
 # package layer, and no RUN between the two.
 numbered=$(grep -n '' <<<"$stage")
 last_dnf=$(grep -E '(^|[ &;])dnf install ' <<<"$numbered" | tail -n 1 | cut -d: -f1)
-for key in QT_VERSION EMSDK_VERSION QT_WASM_CONFIGURE QT_WASM_FORM; do
+for key in QT_VERSION EMSDK_VERSION QT_WASM_CONFIGURE QT_WASM_FORM FMT_VERSION; do
     at=$(grep -E "^[0-9]+:ARG $key(=.*)?\$" <<<"$numbered" | cut -d: -f1 || true)
     [[ -n $at ]] || fail "the full stage does not declare ARG $key"
     ((at > last_dnf)) || fail "ARG $key is declared before the last package layer"
@@ -336,12 +364,13 @@ aqt_run_with "$qt_version" "$aqt_version" x86_64 "" '*/qml/Qt/test'
 # written into it. The two markers of a QT_WASM_FORM start a line, and only
 # there.
 placeholders=$(grep -oE '@[A-Z_]+@' "$notice_in" | sort -u | tr '\n' ' ')
-[[ $placeholders == "@EMSDK_VERSION@ @IF_BUILD_TREE@ @IF_INSTALL@ @QT_COMMIT@ @QT_SERIES@ @QT_VERSION@ @QT_WASM_CONFIGURE@ " ]] ||
+[[ $placeholders == "@EMSDK_VERSION@ @FMT_VERSION@ @IF_BUILD_TREE@ @IF_INSTALL@ @QT_COMMIT@ @QT_SERIES@ @QT_VERSION@ @QT_WASM_CONFIGURE@ " ]] ||
     fail "the notice template has the placeholders '$placeholders'"
 ! grep -Eq '.@IF_(BUILD_TREE|INSTALL)@' "$notice_in" || fail "a form marker of the notice template does not start its line"
-! grep -Eq "$(value QT_VERSION | sed 's/\./\\./g')|$(value EMSDK_VERSION | sed 's/\./\\./g')" "$notice_in" ||
+! grep -Eq "$(value QT_VERSION | sed 's/\./\\./g')|$(value EMSDK_VERSION | sed 's/\./\\./g')|$(value FMT_VERSION | sed 's/\./\\./g')" "$notice_in" ||
     fail "the notice template holds a version that comes from versions.env"
 grep -qF 'COPY NOTICE.in /tmp/NOTICE.in' <<<"$stage" || fail "the template is not copied to /tmp/NOTICE.in"
+grep -qF 'COPY NOTICE-base.txt /tmp/NOTICE-base.txt' <<<"$stage" || fail "the base image's notice is not copied to /tmp/NOTICE-base.txt"
 grep -qF 'COPY notices/LGPL-3.0-only.txt /usr/share/doc/nonbl-devenv/LGPL-3.0-only.txt' <<<"$stage" ||
     fail "the LGPL text is not copied to /usr/share/doc/nonbl-devenv"
 grep -qF 'COPY notices/GPL-3.0-only.txt /usr/share/doc/nonbl-devenv/GPL-3.0-only.txt' <<<"$stage" ||
@@ -360,17 +389,20 @@ for t in bash env rm chmod printf cat grep; do
 done
 ncmd=${notice_run#RUN }
 ncmd=${ncmd//\/tmp\/NOTICE.in/$nwork/NOTICE.in}
+ncmd=${ncmd//\/tmp\/NOTICE-base.txt/$nwork/NOTICE-base.txt}
 ncmd=${ncmd//\/usr\/share\/doc\/nonbl-devenv/$nwork/doc}
 notice_commit=$(value QT_COMMIT)
-notice_run_with() { # notice_run_with <qt> <wasm configure> <emsdk> [form]; sets rc; the notice is in $nwork/doc/NOTICE
+fmt_version=$(value FMT_VERSION)
+notice_run_with() { # notice_run_with <qt> <wasm configure> <emsdk> [form [fmt]]; sets rc; the notice is in $nwork/doc/NOTICE
     rc=0
     rm -f "$nwork/doc/NOTICE"
     cp "$notice_in" "$nwork/NOTICE.in"
+    cp "$images/NOTICE-base.txt" "$nwork/NOTICE-base.txt"
     cp "$lgpl" "$nwork/doc/LGPL-3.0-only.txt"
     cp "$gpl" "$nwork/doc/GPL-3.0-only.txt"
     chmod 600 "$nwork/doc/LGPL-3.0-only.txt" "$nwork/doc/GPL-3.0-only.txt"
     env -i PATH="$nwork/bin" QT_VERSION="$1" QT_WASM_CONFIGURE="$2" EMSDK_VERSION="$3" QT_WASM_FORM="${4-build-tree}" \
-        QT_COMMIT="${notice_commit-}" \
+        FMT_VERSION="${5-$fmt_version}" QT_COMMIT="${notice_commit-}" \
         bash -o pipefail -c "$ncmd" </dev/null >"$nwork/out" 2>&1 || rc=$?
 }
 wasm_line=$(value QT_WASM_CONFIGURE)
@@ -378,7 +410,7 @@ emsdk_version=$(value EMSDK_VERSION)
 notice_run_with "$qt_version" "$wasm_line" "$emsdk_version"
 [[ $rc -eq 0 ]] || fail "the notice RUN fails: $(<"$nwork/out")"
 notice=$nwork/doc/NOTICE
-[[ ! -e $nwork/NOTICE.in ]] || fail "the notice RUN left the template behind"
+[[ ! -e $nwork/NOTICE.in && ! -e $nwork/NOTICE-base.txt ]] || fail "the notice RUN left the template or the base notice behind"
 ! grep -Eq '@[A-Z_]+@' "$notice" || fail "a placeholder is left in the notice"
 grep -qF "Qt $qt_version" "$notice" || fail "the notice does not name Qt $qt_version"
 series=${qt_version%.*}
@@ -426,6 +458,36 @@ for lib in QuickTestUtils QuickControlsTestUtils Qt.test.controls; do
     grep -qF "$lib" "$notice" || fail "the notice does not name $lib, which the image deletes from the release"
 done
 grep -qF 'rewrites the install prefix' "$notice" || fail "the notice does not say what aqtinstall changes in Qt"
+# fmt for WebAssembly: its version, release archive, licence (MIT, with the
+# exception for code embedded in a binary), where the licence file and the
+# source are, and how it was built.
+grep -qxF "fmt $fmt_version" "$notice" || fail "the notice has no entry for fmt $fmt_version"
+fmt_part=$(sed -n '/^fmt /,/^The packages installed from the Fedora/p' "$notice")
+for needle in "https://github.com/fmtlib/fmt/releases/download/$fmt_version/fmt-$fmt_version.zip" 'MIT' 'exception' \
+    '/opt/fmt-wasm/src/LICENSE' '/opt/fmt-wasm' 'Victor Zverovich' 'static' \
+    '-fwasm-exceptions -sSUPPORT_LONGJMP=wasm -pthread' '-DFMT_INSTALL=ON' 'emcmake cmake'; do
+    grep -qF -e "$needle" <<<"$fmt_part" || fail "the notice's entry for fmt does not say '$needle'"
+done
+# The source of Qt and Emscripten, and the Fedora source packages, are
+# published with each image tag.
+grep -qF 'ghcr.io/nonbl/nonbl-devenv/source:<tag>' "$notice" || fail "the notice does not say where the complete source is published"
+grep -qF 'Fedora source RPM' "$notice" || fail "the notice does not say the Fedora source RPMs are published"
+# It names what the artifact holds, and what it leaves out: the prebuilt parts
+# of the Emscripten SDK and the desktop Qt's ICU, which are under permissive
+# licences. The sentences are read with their lines joined.
+joined=$(tr -s ' \n' '  ' <"$notice")
+for needle in 'The source of Qt, of Emscripten and of emsdk, with every Fedora source RPM of this image, is published with each image tag at ghcr.io/nonbl/nonbl-devenv/source:<tag>.' \
+    'LLVM, Binaryen and Node.js, which emsdk installs prebuilt, and the ICU that the desktop Qt release bundles are under permissive licences, and their source is not carried there.'; do
+    grep -qF -e "$needle" <<<"$joined" || fail "the notice does not say: $needle"
+done
+! grep -qF 'source of Qt and of the Emscripten SDK' <<<"$joined" ||
+    fail "the notice says the source of the whole Emscripten SDK is published"
+# The notice ends with the base image's notice, which the base stage installs
+# as its own, set off by a blank line.
+base_lines=$(wc -l <"$images/NOTICE-base.txt")
+[[ $(tail -n "$base_lines" "$notice") == "$(<"$images/NOTICE-base.txt")" ]] || fail "the notice does not end with NOTICE-base.txt"
+[[ -z $(tail -n "$((base_lines + 1))" "$notice" | head -n 1) ]] || fail "no blank line sets off the base image's notice"
+grep -qxF 'simdjson' "$notice" || fail "the notice does not name simdjson"
 for f in "$notice" "$nwork/doc/LGPL-3.0-only.txt" "$nwork/doc/GPL-3.0-only.txt"; do
     [[ $(stat -c %a "$f") == 644 ]] || fail "$f is mode $(stat -c %a "$f"), not 644"
 done
@@ -475,42 +537,63 @@ for v in "" tree Install install\  build-tree,install; do
 done
 
 # Other values land in the notice verbatim, an ampersand and a backslash included.
-notice_run_with 7.1.2 '-a & -b \ -c' 8.7.6
+notice_run_with 7.1.2 '-a & -b \ -c' 8.7.6 build-tree 9.8.7
 [[ $rc -eq 0 ]] || fail "the notice RUN fails for other values: $(<"$nwork/out")"
+grep -qxF 'fmt 9.8.7' "$notice" || fail "the notice's fmt entry does not follow FMT_VERSION"
+grep -qF 'releases/download/9.8.7/fmt-9.8.7.zip' "$notice" || fail "the notice's fmt archive does not follow FMT_VERSION"
 grep -qF 'Qt 7.1.2' "$notice" || fail "the notice does not follow QT_VERSION"
 grep -qF 'qt/7.1/7.1.2/submodules/' "$notice" || fail "the notice's source does not follow QT_VERSION"
 grep -qF -- '-a & -b \ -c' "$notice" || fail "the notice does not quote the configure line verbatim"
 grep -qF 'Emscripten SDK 8.7.6' "$notice" || fail "the notice does not follow EMSDK_VERSION"
 grep -qF 'v7.1.2' "$notice" || fail "the notice's WebAssembly source tag does not follow QT_VERSION"
 grep -qF 'qt/7.1/7.1.2/single/qt-everywhere-src-7.1.2.tar.xz' "$notice" || fail "the notice's source archive does not follow QT_VERSION"
-notice_run_with 7.1.2 '-a & -b \ -c' 8.7.6 install
+notice_run_with 7.1.2 '-a & -b \ -c' 8.7.6 install 9.8.7
 grep -qF 'at the tag v7.1.2 (the commit' "$notice" || fail "the install form's source tag does not follow QT_VERSION"
 grep -qF '8.7.6) and Emscripten' "$notice" || fail "the notice's emsdk tag does not follow EMSDK_VERSION"
 ! grep -qF "$qt_version" "$notice" || fail "the notice still holds the Qt version of versions.env"
 ! grep -qF "$emsdk_version" "$notice" || fail "the notice still holds the Emscripten version of versions.env"
+! grep -qF "$fmt_version" "$notice" || fail "the notice still holds the fmt version of versions.env"
 # The template's lines pass through as they are: backslashes and surrounding
 # blanks included.
 printf '  keeps \\n and a \\\\ pair  \n\ttab\n' >"$nwork/odd.txt"
 cp "$notice_in" "$nwork/NOTICE.in"
+cp "$images/NOTICE-base.txt" "$nwork/NOTICE-base.txt"
 cat "$nwork/odd.txt" >>"$nwork/NOTICE.in"
 rc=0
-env -i PATH="$nwork/bin" QT_VERSION=1.2.3 QT_WASM_CONFIGURE=x EMSDK_VERSION=1.2.3 QT_WASM_FORM=build-tree bash -o pipefail -c "$ncmd" \
-    </dev/null >"$nwork/out" 2>&1 || rc=$?
+env -i PATH="$nwork/bin" QT_VERSION=1.2.3 QT_WASM_CONFIGURE=x EMSDK_VERSION=1.2.3 FMT_VERSION=1.2.3 QT_WASM_FORM=build-tree \
+    bash -o pipefail -c "$ncmd" </dev/null >"$nwork/out" 2>&1 || rc=$?
 [[ $rc -eq 0 ]] || fail "the notice RUN fails for a template with backslashes: $(<"$nwork/out")"
-[[ $(tail -n 2 "$nwork/doc/NOTICE") == "$(cat "$nwork/odd.txt")" ]] ||
-    fail "the notice RUN alters a template line with backslashes or blanks: $(tail -n 2 "$nwork/doc/NOTICE")"
+[[ $(head -n "-$((base_lines + 1))" "$nwork/doc/NOTICE" | tail -n 2) == "$(cat "$nwork/odd.txt")" ]] ||
+    fail "the notice RUN alters a template line with backslashes or blanks: $(head -n "-$((base_lines + 1))" "$nwork/doc/NOTICE" | tail -n 2)"
 # A placeholder the RUN does not know fails the build, and so does a form
 # marker that does not start its line, for either form.
 for odd in '@UNKNOWN@' '  x @IF_INSTALL@ y' '  x @IF_BUILD_TREE@ y'; do
     for form in build-tree install; do
         cp "$notice_in" "$nwork/NOTICE.in"
+        cp "$images/NOTICE-base.txt" "$nwork/NOTICE-base.txt"
         printf '%s\n' "$odd" >>"$nwork/NOTICE.in"
         rc=0
-        env -i PATH="$nwork/bin" QT_VERSION=1.2.3 QT_WASM_CONFIGURE=x EMSDK_VERSION=1.2.3 QT_WASM_FORM="$form" \
+        env -i PATH="$nwork/bin" QT_VERSION=1.2.3 QT_WASM_CONFIGURE=x EMSDK_VERSION=1.2.3 FMT_VERSION=1.2.3 QT_WASM_FORM="$form" \
             bash -o pipefail -c "$ncmd" </dev/null >"$nwork/out" 2>&1 || rc=$?
         [[ $rc -ne 0 ]] || fail "the notice RUN of the $form form accepted a template line '$odd'"
     done
 done
+# A placeholder in the base image's notice, which is appended, fails the build
+# as well: the check covers the whole notice.
+cp "$notice_in" "$nwork/NOTICE.in"
+cp "$images/NOTICE-base.txt" "$nwork/NOTICE-base.txt"
+printf '@UNKNOWN@\n' >>"$nwork/NOTICE-base.txt"
+rc=0
+env -i PATH="$nwork/bin" QT_VERSION=1.2.3 QT_WASM_CONFIGURE=x EMSDK_VERSION=1.2.3 FMT_VERSION=1.2.3 QT_WASM_FORM=build-tree \
+    bash -o pipefail -c "$ncmd" </dev/null >"$nwork/out" 2>&1 || rc=$?
+[[ $rc -ne 0 ]] || fail "the notice RUN accepted a placeholder in NOTICE-base.txt"
+# A missing base notice fails the build.
+cp "$notice_in" "$nwork/NOTICE.in"
+rm -f "$nwork/NOTICE-base.txt"
+rc=0
+env -i PATH="$nwork/bin" QT_VERSION=1.2.3 QT_WASM_CONFIGURE=x EMSDK_VERSION=1.2.3 FMT_VERSION=1.2.3 QT_WASM_FORM=build-tree \
+    bash -o pipefail -c "$ncmd" </dev/null >"$nwork/out" 2>&1 || rc=$?
+[[ $rc -ne 0 ]] || fail "the notice RUN passes without NOTICE-base.txt"
 
 # --- the LGPL text -------------------------------------------------------------
 

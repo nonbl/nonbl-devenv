@@ -20,7 +20,10 @@ and test with. The user is `dev`, with passwordless `sudo`.
 
 Development packages, found with `find_package` or pkg-config without fetching
 anything: OpenSSL, libsodium, libcurl, ICU, the PostgreSQL client library,
-zlib, brotli, jemalloc, fmt, GoogleTest and GoogleMock.
+zlib, brotli, jemalloc, fmt, spdlog, GoogleTest and GoogleMock. simdjson is a
+shared library in `/usr/local`, built without development checks, and found
+with `find_package` only: its CMake package configuration is in `/usr/local`,
+which Fedora's pkg-config does not search.
 
 ## Other tools
 

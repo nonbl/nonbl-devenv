@@ -32,10 +32,13 @@ qt=$(value QT_VERSION)
 emsdk=$(value EMSDK_VERSION)
 qt_commit=$(value QT_COMMIT)
 wasm=$(value QT_WASM_CONFIGURE)
+fmt=$(value FMT_VERSION)
 
 # What the script is meant to check, as text.
 for needle in emsdk_env.sh 'emcc --version' --stack_size=8192 qt-cmake qt-smoke.js qt-smoke.wasm 0061736d \
-    mkspecs/qconfig.pri wasm-exceptions QT_VERSION EMSDK_VERSION NOTICE 'Emscripten SDK'; do
+    mkspecs/qconfig.pri wasm-exceptions QT_VERSION EMSDK_VERSION NOTICE 'Emscripten SDK' \
+    'find_package(fmt 11.1 CONFIG REQUIRED)' 'env -u QT_ADDITIONAL_PACKAGES_PREFIX_PATH' fmt_DIR fmt::format \
+    fmt-smoke.wasm FMT_VERSION fmt-config-version.cmake; do
     grep -qF -e "$needle" "$smoke" || fail "the smoke script lacks $needle"
 done
 
@@ -61,7 +64,7 @@ mkimage() {
     local root=$1
     rm -rf "$root"
     mkdir -p "$root/emsdk/upstream/emscripten" "$root/qtbase/bin" "$root/qtbase/lib/cmake/Qt6" \
-        "$root/qtbase/mkspecs" "$root/tools" "$root/doc"
+        "$root/qtbase/mkspecs" "$root/tools" "$root/doc" "$root/fmt-wasm/lib/cmake/fmt" "$root/fmt-wasm/src"
 
     cat >"$root/emsdk/emsdk_env.sh" <<ENV
 export EMSDK_SOURCED=1
@@ -96,17 +99,47 @@ STUB
     chmod +x "$root/emsdk/upstream/emscripten/emcc"
 
     # qt-cmake and cmake record what they are given and need the environment.
+    # A project that asks for fmt finds it as Qt's toolchain lets it: through
+    # the prefixes of qt.toolchain.extra.cmake beside the toolchain, then those
+    # of QT_ADDITIONAL_PACKAGES_PREFIX_PATH, each searched only under a root
+    # path, as Emscripten's toolchain asks. The folder found is fmt_DIR in the
+    # build's cache.
     cat >"$root/qtbase/bin/qt-cmake" <<'STUB'
 #!/usr/bin/env bash
 [[ -n ${EMSDK_SOURCED:-} ]] || { echo "qt-cmake: not in the emsdk environment" >&2; exit 1; }
 [[ -z ${STUB_QTCMAKE_FAIL:-} ]] || { echo "qt-cmake: boom" >&2; exit 1; }
 printf '%s\n' "$*" >>"$STUB_LOG"
 build=
+src=
 while (($# > 0)); do
     [[ $1 == -B ]] && build=$2
+    [[ $1 == -S ]] && src=$2
     shift
 done
 mkdir -p "$build"
+grep -qF 'find_package(fmt ' "$src/CMakeLists.txt" || exit 0
+hook=$(dirname "$0")/../lib/cmake/Qt6/qt.toolchain.extra.cmake
+prefixes=() roots=()
+if [[ -f $hook ]]; then
+    mapfile -t prefixes < <(sed -n 's/^list(PREPEND CMAKE_PREFIX_PATH \(.*\))$/\1/p' "$hook")
+    mapfile -t roots < <(sed -n 's/^list(PREPEND CMAKE_FIND_ROOT_PATH \(.*\))$/\1/p' "$hook")
+fi
+IFS=':;' read -ra listed <<<"${QT_ADDITIONAL_PACKAGES_PREFIX_PATH-}"
+for prefix in "${listed[@]}"; do
+    prefixes+=("$prefix/lib/cmake")
+    roots+=("$prefix")
+done
+for prefix in "${prefixes[@]}"; do
+    [[ -f $prefix/fmt/fmt-config.cmake ]] || continue
+    for root in "${roots[@]}"; do
+        if [[ $prefix == "$root"/* ]]; then
+            printf 'fmt_DIR:PATH=%s\n' "$prefix/fmt" >"$build/CMakeCache.txt"
+            exit 0
+        fi
+    done
+done
+echo "Could not find a package configuration file provided by \"fmt\"" >&2
+exit 1
 STUB
     cat >"$root/tools/cmake" <<'STUB'
 #!/usr/bin/env bash
@@ -114,11 +147,13 @@ STUB
 [[ -z ${STUB_BUILD_FAIL:-} ]] || { echo "cmake: boom" >&2; exit 1; }
 printf 'cmake %s\n' "$*" >>"$STUB_LOG"
 [[ $1 == --build ]] || exit 0
-[[ -n ${STUB_NO_JS:-} ]] || echo 'js' >"$2/qt-smoke.js"
+name=qt-smoke
+[[ ${2##*/} != fmt-* ]] || name=fmt-smoke
+[[ -n ${STUB_NO_JS:-} ]] || echo 'js' >"$2/$name.js"
 case ${STUB_WASM:-good} in
-good) printf '\000asm\001\000\000\000' >"$2/qt-smoke.wasm" ;;
-bad) printf 'not wasm at all' >"$2/qt-smoke.wasm" ;;
-empty) : >"$2/qt-smoke.wasm" ;;
+good) printf '\000asm\001\000\000\000' >"$2/$name.wasm" ;;
+bad) printf 'not wasm at all' >"$2/$name.wasm" ;;
+empty) : >"$2/$name.wasm" ;;
 none) ;;
 esac
 STUB
@@ -128,6 +163,12 @@ STUB
     printf 'set(PACKAGE_VERSION "%s")\n' "$qt" >"$root/qtbase/lib/cmake/Qt6/Qt6ConfigVersionImpl.cmake"
     printf 'QT.global.enabled_features = version_tagging static cross_compile wasm-exceptions thread future\nQT.global.disabled_features = shared dbus wasm-simd128\n' \
         >"$root/qtbase/mkspecs/qconfig.pri"
+    printf 'set(PACKAGE_VERSION "%s")\n' "$fmt" >"$root/fmt-wasm/lib/cmake/fmt/fmt-config-version.cmake"
+    : >"$root/fmt-wasm/lib/cmake/fmt/fmt-config.cmake"
+    printf 'MIT\n' >"$root/fmt-wasm/src/LICENSE"
+    # The hook the qt-wasm stage writes beside the WebAssembly toolchain.
+    printf 'list(PREPEND CMAKE_PREFIX_PATH %s/lib/cmake)\nlist(PREPEND CMAKE_FIND_ROOT_PATH %s)\n' \
+        "$root/fmt-wasm" "$root/fmt-wasm" >"$root/qtbase/lib/cmake/Qt6/qt.toolchain.extra.cmake"
     mkdir -p "$root/qtbase/sbom"
     for m in qtbase qtsvg qtimageformats qtshadertools qtdeclarative qtwebsockets; do
         printf 'SPDXVersion: SPDX-2.3\n' >"$root/qtbase/sbom/$m-$qt.spdx"
@@ -144,7 +185,7 @@ notice_of() {
     local keep=@IF_BUILD_TREE@ drop=@IF_INSTALL@
     [[ $1 == build-tree ]] || { keep=@IF_INSTALL@ drop=@IF_BUILD_TREE@; }
     sed -e "/^$drop/d" -e "s|^$keep||" -e "s|@QT_VERSION@|$qt|g" -e "s|@QT_SERIES@|${qt%.*}|g" \
-        -e "s|@QT_WASM_CONFIGURE@|$wasm|g" -e "s|@EMSDK_VERSION@|$emsdk|g" -e "s|@QT_COMMIT@|$qt_commit|g" "$notice_in"
+        -e "s|@QT_WASM_CONFIGURE@|$wasm|g" -e "s|@EMSDK_VERSION@|$emsdk|g" -e "s|@QT_COMMIT@|$qt_commit|g" -e "s|@FMT_VERSION@|$fmt|g" "$notice_in"
 }
 
 img=$work/img
@@ -160,8 +201,8 @@ run_smoke() {
     done
     shift
     rc=0
-    env "PATH=$img/tools:$sys" "QT_VERSION=$qt" "EMSDK_VERSION=$emsdk" "STUB_LOG=$work/stub.log" \
-        "SMOKE_EMSDK=$img/emsdk" "SMOKE_QT_WASM=$img/qtbase" "SMOKE_DOC_DIR=$img/doc" \
+    env "PATH=$img/tools:$sys" "QT_VERSION=$qt" "EMSDK_VERSION=$emsdk" "FMT_VERSION=$fmt" "STUB_LOG=$work/stub.log" \
+        "SMOKE_EMSDK=$img/emsdk" "SMOKE_QT_WASM=$img/qtbase" "SMOKE_FMT_WASM=$img/fmt-wasm" "SMOKE_DOC_DIR=$img/doc" \
         "${envs[@]}" bash "$smoke" "$@" >"$work/out" 2>"$work/err" || rc=$?
 }
 passes() { # passes <section> [env...]
@@ -285,6 +326,62 @@ cp "$work/qconfig.other" "$features"
 refuses "the Qt lists threads, not thread" "feature thread" qt
 cp "$work/qconfig.keep" "$features"
 needs qt QT_VERSION
+
+# --- fmt -----------------------------------------------------------------------
+
+passes fmt
+# A project that finds fmt with find_package and calls fmt::format is
+# configured by the WebAssembly qt-cmake, under Emscripten's environment, with
+# no prefix of its own and QT_ADDITIONAL_PACKAGES_PREFIX_PATH unset, so that
+# the toolchain hook alone finds fmt; and built.
+grep -qE -- '^-S .*fmt-sample -B .*fmt-wasm-build -G Ninja$' "$work/stub.log" || fail "qt-cmake is not run on the fmt project: $(<"$work/stub.log")"
+! grep -qE -- 'CMAKE_PREFIX_PATH|CMAKE_FIND_ROOT_PATH' "$work/stub.log" || fail "the fmt project is given a prefix of its own: $(<"$work/stub.log")"
+grep -qE '^cmake --build .*fmt-wasm-build' "$work/stub.log" || fail "the fmt project is not built"
+refuses "qt-cmake is missing" "qt-cmake" fmt "SMOKE_QT_WASM=$work/nowhere"
+refuses "qt-cmake fails" "does not configure" fmt STUB_QTCMAKE_FAIL=1
+refuses "the environment script fails" "does not configure" fmt STUB_ENV_FAIL=1
+refuses "the build fails" "does not build" fmt STUB_BUILD_FAIL=1
+refuses "the build leaves no .js" "fmt-smoke.js" fmt STUB_NO_JS=1
+refuses "the build leaves no .wasm" "fmt-smoke.wasm" fmt STUB_WASM=none
+refuses "the .wasm is empty" "fmt-smoke.wasm" fmt STUB_WASM=empty
+refuses "the .wasm is not WebAssembly" "fmt-smoke.wasm" fmt STUB_WASM=bad
+# The toolchain hook finds fmt, and nothing else does it for the script: an
+# image without the hook fails, whatever QT_ADDITIONAL_PACKAGES_PREFIX_PATH of
+# the caller names.
+hook=$img/qtbase/lib/cmake/Qt6/qt.toolchain.extra.cmake
+mv "$hook" "$work/hook.away"
+refuses "the toolchain hook is missing" "does not configure" fmt
+refuses "the toolchain hook is missing and the caller names fmt's prefix" "does not configure" fmt \
+    "QT_ADDITIONAL_PACKAGES_PREFIX_PATH=$img/fmt-wasm"
+grep -F CMAKE_PREFIX_PATH "$work/hook.away" >"$hook"
+refuses "the toolchain hook gives no root path" "does not configure" fmt
+# fmt is the one in the image's prefix, as fmt_DIR in the build's cache says.
+mkdir -p "$work/otherfmt/lib/cmake/fmt"
+: >"$work/otherfmt/lib/cmake/fmt/fmt-config.cmake"
+printf 'list(PREPEND CMAKE_PREFIX_PATH %s/lib/cmake)\nlist(PREPEND CMAKE_FIND_ROOT_PATH %s)\n' \
+    "$work/otherfmt" "$work/otherfmt" >"$hook"
+refuses "the toolchain hook finds another fmt" "$img/fmt-wasm/lib/cmake/fmt" fmt
+mv "$work/hook.away" "$hook"
+passes fmt "QT_ADDITIONAL_PACKAGES_PREFIX_PATH=$work/otherfmt"
+passes fmt "QT_ADDITIONAL_PACKAGES_PREFIX_PATH=/nowhere"
+# fmt is of FMT_VERSION, as its package version file says, with its licence and
+# its configuration in the image.
+refuses "fmt is another release" "is not 11.0.0" fmt FMT_VERSION=11.0.0
+printf 'set(PACKAGE_VERSION "%s0")\n' "$fmt" >"$img/fmt-wasm/lib/cmake/fmt/fmt-config-version.cmake"
+refuses "fmt is a longer release number" "is not $fmt" fmt
+rm "$img/fmt-wasm/lib/cmake/fmt/fmt-config-version.cmake"
+refuses "fmt records no version" "fmt-config-version.cmake" fmt
+printf 'set(PACKAGE_VERSION "%s")\n' "$fmt" >"$img/fmt-wasm/lib/cmake/fmt/fmt-config-version.cmake"
+mv "$img/fmt-wasm/lib/cmake/fmt/fmt-config.cmake" "$work/fmt-config.away"
+refuses "fmt has no package configuration" "fmt-config.cmake" fmt
+mv "$work/fmt-config.away" "$img/fmt-wasm/lib/cmake/fmt/fmt-config.cmake"
+mv "$img/fmt-wasm/src/LICENSE" "$work/fmt-licence.away"
+refuses "the source of fmt has no licence" "/src/LICENSE" fmt
+: >"$img/fmt-wasm/src/LICENSE"
+refuses "the licence of fmt is empty" "/src/LICENSE" fmt
+mv "$work/fmt-licence.away" "$img/fmt-wasm/src/LICENSE"
+needs fmt FMT_VERSION
+passes fmt
 
 # --- notice --------------------------------------------------------------------
 

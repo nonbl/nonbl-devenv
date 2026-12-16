@@ -7,9 +7,10 @@ version = 1
 # Files that an image carries as they are, or that cannot hold a comment, so
 # they cannot carry an inline header: the descriptions of each image's
 # environment are copied to /etc/devenv/environment.md, the notice template is
-# filled in and installed, the notice of the Fedora packages is installed, and the devcontainer metadata is JSON.
+# filled in and installed, the notices of the base image and of the Fedora
+# packages are installed, and the devcontainer metadata is JSON.
 [[annotations]]
-path = ["environment/*.md", "NOTICE.in", "NOTICE-fedora.txt", "devcontainer.metadata.json"]
+path = ["environment/*.md", "NOTICE.in", "NOTICE-base.txt", "NOTICE-fedora.txt", "devcontainer.metadata.json"]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 Crown Orange, Bulgaria"
 SPDX-License-Identifier = "Apache-2.0"

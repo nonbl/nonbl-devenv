@@ -32,13 +32,14 @@ value() { sed -n "s/^$1=//p" "$versions"; }
 qt=$(value QT_VERSION)
 wasm=$(value QT_WASM_CONFIGURE)
 emsdk=$(value EMSDK_VERSION)
+fmt=$(value FMT_VERSION)
 qt_commit=$(value QT_COMMIT)
 modules=(qtbase qtdeclarative qtimageformats qtshadertools qtsvg qtwebsockets)
 
 # What the script is meant to check, as text.
 for needle in qt-cmake QT_QPA_PLATFORM=offscreen QT_VERSION QT_WASM_CONFIGURE xvfb-run xdotool \
     ImageGrab brotli node LGPL-3.0-only Qt-GPL-exception-1.0 NOTICE download.qt.io msgpack QuickTestUtils \
-    QuickControlsTestUtils Qt/test/controls; do
+    QuickControlsTestUtils Qt/test/controls 'find_package(fmt 11.1 CONFIG REQUIRED)' fmt_DIR /usr/lib64/cmake/fmt; do
     grep -qF -e "$needle" "$smoke" || fail "the smoke script lacks $needle"
 done
 for m in "${modules[@]}"; do
@@ -79,19 +80,43 @@ mkimage() {
     cp "$gpl" "$root/doc/GPL-3.0-only.txt"
     # The notice of the default QT_WASM_FORM, build-tree.
     sed -e '/^@IF_INSTALL@/d' -e 's|^@IF_BUILD_TREE@||' -e "s|@QT_VERSION@|$qt|g" -e "s|@QT_SERIES@|${qt%.*}|g" \
-        -e "s|@QT_WASM_CONFIGURE@|$wasm|g" -e "s|@EMSDK_VERSION@|$emsdk|g" -e "s|@QT_COMMIT@|$qt_commit|g" "$notice_in" >"$root/doc/NOTICE"
+        -e "s|@QT_WASM_CONFIGURE@|$wasm|g" -e "s|@EMSDK_VERSION@|$emsdk|g" -e "s|@QT_COMMIT@|$qt_commit|g" -e "s|@FMT_VERSION@|$fmt|g" "$notice_in" >"$root/doc/NOTICE"
 
     # qt-cmake records its arguments; the build that follows makes the program.
+    # A project that asks for fmt searches in the order the desktop Qt's
+    # toolchain sets: the prefixes of a qt.toolchain.extra.cmake beside the
+    # toolchain and of QT_ADDITIONAL_PACKAGES_PREFIX_PATH first, then Fedora's
+    # fmt, which is there unless STUB_NO_FMT is set. The folder found is
+    # fmt_DIR in the build's cache.
     cat >"$root/Qt/$qt/gcc_64/bin/qt-cmake" <<'STUB'
 #!/usr/bin/env bash
 [[ -z ${STUB_QTCMAKE_FAIL:-} ]] || { echo "qt-cmake: boom" >&2; exit 1; }
 printf '%s\n' "$*" >>"$STUB_LOG"
 build=
+src=
 while (($# > 0)); do
     [[ $1 == -B ]] && build=$2
+    [[ $1 == -S ]] && src=$2
     shift
 done
 mkdir -p "$build"
+grep -qF 'find_package(fmt ' "$src/CMakeLists.txt" || exit 0
+hook=$(dirname "$0")/../lib/cmake/Qt6/qt.toolchain.extra.cmake
+prefixes=()
+[[ ! -f $hook ]] || mapfile -t prefixes < <(sed -n 's/^list(PREPEND CMAKE_PREFIX_PATH \(.*\))$/\1/p' "$hook")
+IFS=':;' read -ra listed <<<"${QT_ADDITIONAL_PACKAGES_PREFIX_PATH-}"
+for prefix in "${listed[@]}"; do
+    prefixes+=("$prefix/lib/cmake")
+done
+[[ -n ${STUB_NO_FMT:-} ]] || prefixes+=(/usr/lib64/cmake)
+for prefix in "${prefixes[@]}"; do
+    if [[ $prefix == /usr/lib64/cmake || -f $prefix/fmt/fmt-config.cmake ]]; then
+        printf 'fmt_DIR:PATH=%s\n' "$prefix/fmt" >"$build/CMakeCache.txt"
+        exit 0
+    fi
+done
+echo "Could not find a package configuration file provided by \"fmt\"" >&2
+exit 1
 STUB
     cat >"$root/bin/cmake" <<'STUB'
 #!/usr/bin/env bash
@@ -217,6 +242,27 @@ for fact in "qt=$qt" "runtime=$qt" scene=devenv 'pixel=#336699' svg=ok webp=ok w
     refuses "the program does not report $fact" "$fact" qt STUB_DROP="$fact"
 done
 needs qt QT_VERSION
+
+# --- fmt -----------------------------------------------------------------------
+
+passes fmt
+# A project that asks for fmt is configured by the desktop qt-cmake, with no
+# prefix of its own, and finds Fedora's fmt.
+grep -qE -- '^-S .*fmt-sample -B .*fmt-build -G Ninja$' "$work/stub.log" || fail "qt-cmake is not run on the fmt project: $(<"$work/stub.log")"
+! grep -qE -- 'CMAKE_PREFIX_PATH|CMAKE_FIND_ROOT_PATH' "$work/stub.log" || fail "the fmt project is given a prefix of its own: $(<"$work/stub.log")"
+refuses "qt-cmake is missing" qt-cmake fmt PATH="$tools_dir:$sys"
+refuses "qt-cmake fails" "does not configure" fmt STUB_QTCMAKE_FAIL=1
+refuses "no fmt is found" "does not configure" fmt STUB_NO_FMT=1
+# The fmt built for WebAssembly, named by the variable the desktop toolchain
+# reads or by a hook beside it, is found first, and fails the check.
+mkdir -p "$work/fmt-wasm/lib/cmake/fmt"
+: >"$work/fmt-wasm/lib/cmake/fmt/fmt-config.cmake"
+refuses "QT_ADDITIONAL_PACKAGES_PREFIX_PATH names the WebAssembly fmt" "$work/fmt-wasm/lib/cmake/fmt" fmt \
+    "QT_ADDITIONAL_PACKAGES_PREFIX_PATH=$work/fmt-wasm"
+printf 'list(PREPEND CMAKE_PREFIX_PATH %s/lib/cmake)\n' "$work/fmt-wasm" >"$img/Qt/$qt/gcc_64/lib/cmake/Qt6/qt.toolchain.extra.cmake"
+refuses "a hook beside the desktop toolchain names the WebAssembly fmt" "/usr/lib64/cmake/fmt" fmt
+rm "$img/Qt/$qt/gcc_64/lib/cmake/Qt6/qt.toolchain.extra.cmake"
+passes fmt QT_ADDITIONAL_PACKAGES_PREFIX_PATH=/nowhere
 
 # --- libs ----------------------------------------------------------------------
 

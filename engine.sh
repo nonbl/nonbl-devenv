@@ -4,15 +4,15 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-# Sourced by build.sh, which builds and pushes the images: the choice of the
-# container engine, the registry reference, and the push path with its
-# credentials. Sourcing defines functions
-# only. The sourcing script defines die and refuse (a message and exit 1; a
-# message, its usage and exit 2), switches tracing and allexport off, and reads
-# DEVENV_REGISTRY_TOKEN into the variable token and unsets it, all before it
-# sources this file: the token is never traced, and no sourced file or engine
-# sees it in the environment. It also unsets authdir, so engine_cleanup removes
-# only a folder that engine_login made.
+# Sourced by build.sh, which builds and pushes the images, and by sources.sh,
+# which reads the pushed images: the choice of the container engine, the
+# registry reference, and the push path with its credentials. Sourcing defines
+# functions only. The sourcing script defines die and refuse (a message and exit
+# 1; a message, its usage and exit 2), switches tracing and allexport off, and
+# unsets DEVENV_REGISTRY_TOKEN, having read it into the variable token if it
+# pushes, all before it sources this file: the token is never traced, and no
+# sourced file or engine sees it in the environment. It also unsets authdir, so
+# engine_cleanup removes only a folder that engine_login made.
 #
 # The credentials come from the environment only:
 #
