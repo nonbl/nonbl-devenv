@@ -590,7 +590,11 @@ check_fmt() {
         { why="the fmt RUN comes before the pruning of the precompiled headers"; return 1; }
     cmd=$(run_text "$df" 'FMT_VERSION') || { why="no RUN builds fmt"; return 1; }
     cmd=${cmd//\/opt\/fmt-wasm/$w/fmt-wasm}
-    cmd=${cmd//\/tmp\//$w/scratch/}
+    # The work folder may itself lie under /tmp (a runner's TMPDIR): it is
+    # held aside while the Dockerfile's /tmp/ moves into the scratch folder.
+    cmd=${cmd//"$w"/@WORK@}
+    cmd=${cmd//\/tmp\//@WORK@/scratch/}
+    cmd=${cmd//@WORK@/$w}
     url="https://github.com/fmtlib/fmt/releases/download/$fmt_version/fmt-$fmt_version.zip"
     # curl writes the archive to the file after -o; sha256sum -c compares the
     # sum on its line with the sum of the archive; bsdtar unpacks a tree whose
