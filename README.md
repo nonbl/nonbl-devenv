@@ -62,10 +62,12 @@ Pushing a tag `v*` runs `.github/workflows/publish.yml`, which runs the tests an
 pushes `base` and `full` to `ghcr.io/nonbl/nonbl-devenv/<image>:<tag>`. It then
 publishes the source that the licences of the two images' contents require as
 `ghcr.io/nonbl/nonbl-devenv/source:<tag>`, which `sources.sh` collects from the
-pushed images, and makes a release of the tag with the SPDX SBOM of each image
-attached. The first release creates the package `source` on ghcr.io, beside
-`base` and `full`; it must be public whenever `base` and `full` are, or the
-source the images offer cannot be fetched.
+pushed images, and attaches the SPDX SBOM of each image to the tag's release.
+A release made by hand with the tag keeps its title and notes; a tag pushed
+alone gets a release made by the workflow. The first release creates the
+package `source` on ghcr.io, beside `base` and `full`; it must be public
+whenever `base` and `full` are, or the source the images offer cannot be
+fetched.
 
 The source artifact holds one file per layer: the source RPM of every Fedora
 package of the images, under `rpms/`; the source of Qt, both the desktop Qt in

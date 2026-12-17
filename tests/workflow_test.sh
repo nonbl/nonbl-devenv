@@ -101,6 +101,37 @@ assert "--push" not in trial_text and "secrets." not in trial_text and "docker l
 assert "inputs.image" in trial_text and '"$IMAGE"' in trial_text, "the trial image is not passed through the environment"
 assert "${{ inputs" not in " ".join(s.get("run", "") for s in trial["jobs"]["build"]["steps"]), "the trial interpolates an input into a script"
 PY
+# The release step against a stub gh, which records its calls and answers
+# `release view` as the case wants: a release made by hand with the tag gains
+# the SBOMs and keeps its title and notes; a tag pushed alone gets a release
+# made from it.
+python3 -I - "$workflow" >release.sh <<'PY' || fail "no release step"
+import sys, yaml
+doc = yaml.safe_load(open(sys.argv[1]))
+print([s for s in doc["jobs"]["release"]["steps"] if s.get("name") == "Release"][0]["run"])
+PY
+mkdir -p stubs
+cat >stubs/gh <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >>gh.log
+[[ "$1 $2" != "release view" ]] || exit "$GH_VIEW_EXIT"
+STUB
+chmod +x stubs/gh
+release_step() {
+    : >gh.log
+    GH_VIEW_EXIT=$1 GITHUB_REF_NAME=v9.9.9 GITHUB_REPOSITORY=nonbl/nonbl-devenv \
+        PATH="$PWD/stubs:$PATH" bash -e release.sh >/dev/null 2>&1
+}
+release_step 0 || fail "the release step fails when the release exists"
+grep -qx 'release upload v9.9.9 --repo nonbl/nonbl-devenv --clobber sbom-base.spdx.json sbom-full.spdx.json' gh.log ||
+    fail "the SBOMs are not attached to the existing release: $(<gh.log)"
+! grep -qE '^release (create|edit)' gh.log || fail "the existing release is made again or edited: $(<gh.log)"
+release_step 1 || fail "the release step fails when there is no release"
+grep -q '^release create v9.9.9 --repo nonbl/nonbl-devenv --verify-tag ' gh.log ||
+    fail "no release is made from the tag: $(<gh.log)"
+grep -q 'sbom-base.spdx.json sbom-full.spdx.json$' gh.log || fail "the new release lacks the SBOMs: $(<gh.log)"
+! grep -q '^release upload' gh.log || fail "assets are uploaded to a release that does not exist: $(<gh.log)"
+
 # The README says the first release creates the source package, which must be
 # as public as the images, or the source they offer cannot be fetched.
 publish=$(awk '/^## Publish the images$/ { on = 1; next } on && /^## / { exit } on' "$DEVENV_ROOT/README.md" | tr -s ' \n' '  ')

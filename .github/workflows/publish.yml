@@ -154,8 +154,11 @@ jobs:
             --artifact-type application/vnd.nonbl.devenv.source.v1 \
             "$DEVENV_REGISTRY/source:$GITHUB_REF_NAME" "${files[@]}"
 
-  # The release of the tag, with the SBOMs. It is the only job that writes
-  # contents, and it runs no code but the GitHub CLI.
+  # The release of the tag, with the SBOMs. A release made by hand with the
+  # tag, which pushes the tag and so starts this workflow, keeps its title and
+  # notes and gains the SBOMs; a tag pushed alone gets a release made here. It
+  # is the only job that writes contents, and it runs no code but the GitHub
+  # CLI.
   release:
     needs: [sbom, source]
     runs-on: ubuntu-24.04
@@ -167,6 +170,11 @@ jobs:
           name: sbom
       - name: Release
         run: |
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null; then
+            gh release upload "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --clobber \
+              sbom-base.spdx.json sbom-full.spdx.json
+            exit 0
+          fi
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag \
             --title "$GITHUB_REF_NAME" \
             --notes "The base and full images, ghcr.io/nonbl/nonbl-devenv/<image>:$GITHUB_REF_NAME. The SBOM of each is attached. The source their licences require is ghcr.io/nonbl/nonbl-devenv/source:$GITHUB_REF_NAME, fetched with oras pull." \
